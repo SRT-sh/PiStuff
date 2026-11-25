@@ -7,7 +7,6 @@
   'use strict';
   const colors = {current: '#841617', best: '#777777', recent: '#841617'};
   const labels = {current: 'Current', best: 'Best', recent: 'Recent speed'};
-  const hint = 'Hover or tap the trace to inspect speed. Arrow keys also select samples.';
   const finite = Number.isFinite;
   function projectTrace(points, origin) {
     if (!origin) return [];
@@ -156,7 +155,7 @@
       for (const s of [...speedSeries].reverse()) line(sc, s.points, s.kind, true);
       if (!speeds.length) sc.fillText('Waiting for speed samples', domain.left + 10, domain.top + 25);
       const hit = selected();
-      if (!hit) {selection = null; tooltip.hidden = true; if (readout.textContent !== hint) readout.textContent = hint; return;}
+      if (!hit) {selection = null; tooltip.hidden = true; if (readout.textContent) readout.textContent = ''; return;}
       const mapPoint = traceSeries.find(s => s.kind === hit.kind)?.points.find(p => p.key === hit.point.key);
       if (mapPoint) {dot(ctx, mapPoint, '#fff', 7); dot(ctx, mapPoint, colors[hit.kind], 4);}
       if (finite(hit.point.speed_mph)) {

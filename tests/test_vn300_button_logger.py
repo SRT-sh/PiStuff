@@ -1,4 +1,5 @@
-import csv
+import datetime as dt
+import math
 import contextlib
 import json
 import random
@@ -33,6 +34,21 @@ except ImportError:
     sys.modules["serial.tools.list_ports"] = serial_list_ports_module
 
 import logger
+from motec_ld import LdCapture, read_channels
+
+
+def make_ld_capture(directory, name='RUN001'):
+    return LdCapture(Path(directory) / (name + '.ld'), dt.datetime.now().astimezone())
+
+
+def ld_data(path):
+    with path.open('rb') as stream:
+        return {channel.name: (channel.hz, list(channel.values(stream))) for channel in read_channels(path)}
+
+
+def observed(path, name):
+    hz, values = ld_data(path)[name]
+    return [(index / hz, value) for index, value in enumerate(values) if math.isfinite(value)]
 
 
 class LoggingRestartTests(unittest.TestCase):
@@ -310,6 +326,31 @@ class SetupStreamTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_setup_stream_stops_can_before_returning_to_acquisition(self):
+        stopped = threading.Event()
+        def live_can(config, started_at, event, *, recording=None):
+            self.assertIsNone(recording)
+            event.wait(2)
+            if event.is_set():
+                stopped.set()
+        logger.setup_stream_requested.set()
+        with mock.patch.object(logger.serial, 'Serial', FakeSerial), mock.patch.object(logger, 'run_can_logger', side_effect=live_can) as receiver:
+            logger.run_setup_stream('COM_TEST', 921600, 'ascii', {'enabled': True})
+        receiver.assert_called_once()
+        self.assertTrue(stopped.is_set(), 'CAN live receiver must stop before a recording can start')
+
+    def test_setup_stream_closes_can_when_serial_open_fails(self):
+        stopped = threading.Event()
+        def live_can(config, started_at, event, *, recording=None):
+            event.wait(2)
+            if event.is_set():
+                stopped.set()
+        logger.setup_stream_requested.set()
+        with mock.patch.object(logger.serial, 'Serial', side_effect=OSError('Disconnected')), mock.patch.object(logger, 'run_can_logger', side_effect=live_can):
+            with self.assertRaises(OSError):
+                logger.run_setup_stream('COM_TEST', 921600, 'ascii', {'enabled': True})
+        self.assertTrue(stopped.is_set())
+
     def test_setup_stream_publishes_fields_without_timing_or_run_files(self):
         parsed = {
             "message_type": "VNYPR",
@@ -572,7 +613,7 @@ class SessionPipelineTests(unittest.TestCase):
         logger.active_session_stop.clear()
         logger.shutdown_requested.clear()
 
-    def test_session_writes_complete_raw_stream_and_validated_csv(self):
+    def test_session_writes_complete_raw_stream_and_combined_ld(self):
         packets = [
             make_binary_packet(1_000_000_000),
             make_binary_packet(1_010_000_000),
@@ -580,8 +621,19 @@ class SessionPipelineTests(unittest.TestCase):
         ]
         stream = b"".join(packets)
         chunks = [stream[:333], stream[333:1200], stream[1200:]]
-        fake_serial = self.PacketSerial(chunks)
+        steering = logger.SteeringReader('/dev/arduino')
+        mass_flow = logger.MassFlowReader()
 
+        class SessionSerial(self.PacketSerial):
+            def read(self, size):
+                if len(self.chunks) == len(chunks):
+                    steering.accept_line(b'315', steering.session_start + 0.02)
+                    mass_flow._publish({'sample_status': 'ok', 'air_raw': 8388608, 'o2_raw': 8388608,
+                                        'air_slm': 0, 'o2_slm': 0, 'range': 'in_range'},
+                                       'online', '', mass_flow.session_start + 0.02)
+                return super().read(size)
+
+        fake_serial = SessionSerial(chunks.copy())
         log_dir = Path(__file__).resolve().parents[1] / "archive/work" / f"session_pipeline_test_{uuid.uuid4().hex}"
         log_dir.mkdir(parents=True)
         try:
@@ -595,20 +647,35 @@ class SessionPipelineTests(unittest.TestCase):
                     log_dir,
                     parse_mode="binary",
                     can_config={"enabled": False},
+                    steering=steering,
+                    mass_flow=mass_flow,
                 )
 
             raw_path = next(log_dir.glob("*_COM_TEST.bin"))
-            binary_path = next(log_dir.glob("*_BINARY.csv"))
+            binary_path = next(log_dir.glob("*.ld"))
             metadata_path = next(log_dir.glob("*_session_metadata.json"))
             raw_bytes = raw_path.read_bytes()
-            rows = list(csv.DictReader(binary_path.read_text(encoding="utf-8").splitlines()))
+            imu = observed(binary_path, "Checksum_OK")
+            samples = ld_data(binary_path)
+            self.assertEqual(observed(binary_path, "Steering_Raw"), [(0.02, 315)])
+            self.assertEqual(observed(binary_path, "Mass_Flow_Air_slm"), [(0.02, 0)])
+            self.assertEqual(list(log_dir.glob("*.csv")), [log_dir / "VN300_run_metadata.csv"])
+            from analysis import load_vnins
+            from timeline import manifest, read_series
+            self.assertEqual(len(load_vnins(binary_path)), 3)
+            channels = manifest([binary_path])['channels']
+            angle = next(c for c in channels if c['name'] == 'Steering_Raw')
+            series = read_series([binary_path], [angle['id']], 0, 1, 0.1)
+            self.assertEqual(series[angle['id']][-1], [0.02, 315])
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         finally:
             shutil.rmtree(log_dir, ignore_errors=True)
 
         self.assertEqual(raw_bytes, stream)
-        self.assertEqual(len(rows), 3)
-        self.assertTrue(all(row["Checksum_OK"] == "True" for row in rows))
+        self.assertEqual(len(imu), 3)
+        self.assertTrue(all(value == 1 for _, value in imu))
+        self.assertEqual(samples["Checksum_OK"][0], 100)
+        self.assertAlmostEqual(imu[-1][0] - imu[0][0], 0.02)
         self.assertEqual(metadata["binary_packets"], 3)
         self.assertEqual(metadata["binary_crc_errors"], 0)
         self.assertEqual(metadata["binary_time_gaps"], 0)

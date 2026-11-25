@@ -59,7 +59,7 @@ function createEditor({onDirty}){
  document.querySelectorAll('.gps-capture,.gps-center,#gateLocate,#useGpsHeading').forEach(btn=>btn.disabled=!valid);draw();}
  function offline(){packet=null;update(null);}
  function restore(){if(!areas.length){restorePending=true;return;}restorePending=false;const p=readPoint('start',1),m=p?project(p.lat,p.lon):null,match=m?areas.find(a=>m.x>=a.extent.xmin&&m.x<=a.extent.xmax&&m.y>=a.extent.ymin&&m.y<=a.extent.ymax):null;if(match&&area!==match){$('gateArea').value=match.id;$('gateArea').onchange();}else draw();}
- try{const saved=localStorage.getItem('srt-gate-area');if(['ou','riverwind'].includes(saved))$('gateArea').value=saved;}catch(e){}
+ try{const saved=localStorage.getItem('srt-gate-area');if([...$('gateArea').options].some(option=>option.value===saved))$('gateArea').value=saved;}catch(e){}
  offline();fetch('/assets/map-areas.json').then(r=>{if(!r.ok)throw new Error('Offline maps unavailable');return r.json();}).then(data=>{areas=data;$('gateArea').onchange();if(restorePending)restore();}).catch(e=>say(e.message));
  return {update,draw,offline,restore};
 }

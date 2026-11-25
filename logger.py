@@ -5,8 +5,9 @@ VN-300 switch-controlled logger and lightweight live dashboard for Raspberry Pi.
 Behavior:
 - Starts at boot and reads the LOG switch position.
 - LOG switch closed starts logging; open stops and flushes the run.
+- CAN engine RPM can start logging automatically with a delayed stop.
 - POWER button hold stops logging and shuts the Pi down.
-- While logging, writes raw .bin and parsed per-message CSV files.
+- While logging, captures raw input and writes a MoTeC .ld file at stop.
 - While running, serves a browser dashboard on http://<pi-ip>:8080/.
 
 Default wiring uses contacts from GPIO pin to GND with internal pull-ups:
@@ -19,6 +20,9 @@ from __future__ import annotations
 import argparse
 import binascii
 import csv
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from copy import copy
 import datetime as dt
 import getpass
 import json
@@ -45,6 +49,7 @@ from serial.tools import list_ports
 from bisect import bisect_right
 from dataclasses import asdict, dataclass
 from collections import deque
+from motec_ld import LdCapture, sync_directory
 from mass_flow import MassFlowReader, validate_settings as validate_mass_flow_settings
 
 
@@ -167,10 +172,8 @@ class SteeringReader:
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.thread = None
-        self.file = None
         self.writer = None
         self.session_start = None
-        self.last_flush = 0.0
         self.state = {
             "enabled": True, "calibrated": calibration is not None, "status": "connecting",
             "calibration": asdict(calibration) if calibration else None,
@@ -205,7 +208,7 @@ class SteeringReader:
         return result
 
     def set_calibration(self, calibration):
-        """Switch profiles between runs without mixing scales in one CSV."""
+        """Switch profiles between runs without mixing scales in one recording."""
         if not isinstance(calibration, SteeringCalibration):
             raise ValueError("A valid steering calibration is required")
         with self.lock:
@@ -225,51 +228,15 @@ class SteeringReader:
         self.thread = threading.Thread(target=self._read_loop, name="steering-usb", daemon=True)
         self.thread.start()
 
-    def begin_recording(self, log_dir, file_prefix, session_start):
+    def begin_recording(self, capture, session_start):
         with self.lock:
-            self.end_recording()
-            self.state.update(recorded_samples=0, write_error="")
+            self.writer = capture
             self.session_start = session_start
-            path = Path(log_dir) / f"{file_prefix}_STEERING.csv"
-            try:
-                self.file = path.open("w", newline="", encoding="utf-8")
-                self.writer = csv.writer(self.file)
-                header = ["Pi_Logger_Elapsed_Time_s", "System_Time_ISO", "Steering_Raw"]
-                if self.calibration:
-                    header += ["Steering_Angle_deg", "Steering_Outside_Calibration"]
-                if self.input_format in ARDUINO_ANALOG_FORMATS:
-                    header += ["Steering_Voltage_V", "Airspeed_Raw", "Airspeed_Voltage_V",
-                               "Airspeed_mps", "Airspeed_mph", "Airspeed_Range"]
-                self.writer.writerow(header)
-                self.file.flush()
-                self.last_flush = time.monotonic()
-                self.state["recording"] = True
-                logging.info("Steering raw CSV output: %s", path)
-            except OSError as exc:
-                self._write_failed(exc)
-
-    def _write_failed(self, exc):
-        self.state["write_error"] = str(exc)
-        self.state["recording"] = False
-        logging.error("Steering CSV write failed: %s", exc)
-        self.writer = None
-        if self.file:
-            try:
-                self.file.close()
-            except OSError:
-                pass
-        self.file = None
+            self.state.update(recorded_samples=0, write_error="", recording=True)
 
     def end_recording(self):
         with self.lock:
-            if self.file:
-                try:
-                    self.file.flush()
-                    os.fsync(self.file.fileno())
-                    self.file.close()
-                except OSError as exc:
-                    self._write_failed(exc)
-            self.file = self.writer = None
+            self.writer = None
             self.state["recording"] = False
             return self.snapshot()
 
@@ -310,24 +277,21 @@ class SteeringReader:
             self.state["samples"] += 1
             if self.writer and received_at >= self.session_start:
                 try:
-                    row = [
-                        f"{received_at - self.session_start:.6f}",
-                        dt.datetime.now().astimezone().isoformat(timespec="milliseconds"),
-                        value,
-                    ]
+                    values = {"Steering_Raw": value}
                     if self.calibration:
-                        row += [f"{angle:.6f}", outside]
-                    if self.input_format in ARDUINO_ANALOG_FORMATS:
-                        row += [f"{steering_voltage:.6f}", air_raw, f"{air_voltage:.6f}",
-                                "" if speed is None else f"{speed:.6f}",
-                                "" if speed is None else f"{speed / 0.44704:.6f}", range_status]
-                    self.writer.writerow(row)
+                        values.update(Steering_Angle_deg=angle, Steering_Outside_Calibration=outside)
+                    if airspeed is not None:
+                        values.update(Steering_Voltage_V=steering_voltage, Airspeed_Raw=air_raw,
+                                      Airspeed_Voltage_V=air_voltage, Airspeed_mps=speed,
+                                      Airspeed_mph=airspeed["speed_mph"],
+                                      Airspeed_Range={"below_nominal_zero": -1, "in_range": 0,
+                                                      "above_range": 1}[range_status])
+                    self.writer.append("S", received_at - self.session_start, values)
                     self.state["recorded_samples"] += 1
-                    if received_at - self.last_flush >= 1.0:
-                        self.file.flush()
-                        self.last_flush = received_at
                 except OSError as exc:
-                    self._write_failed(exc)
+                    self.state.update(write_error=str(exc), recording=False)
+                    self.writer = None
+                    logging.error("Steering log write failed: %s", exc)
 
     def _read_loop(self):
         while not self.stop_event.is_set():
@@ -428,14 +392,17 @@ except ImportError:
 
 
 READ_SIZE = 65536
+CAPTURE_READ_BYTES = 4096
+ASCII_LOG_BYTES = b"\r\n\t" + bytes(range(32, 127))
 SERIAL_TIMEOUT_S = 0.05
 FLUSH_INTERVAL_S = 5.0
-CAPTURE_QUEUE_MAX_CHUNKS = 4096
-FILE_BUFFER_BYTES = 1024 * 1024
+CAPTURE_QUEUE_MAX_CHUNKS = 16
 EXPECTED_BINARY_PERIOD_S = 0.01
 BINARY_GAP_THRESHOLD_S = 0.03
 RECONNECT_DELAY_S = 2.0
 LOG_SWITCH_DEBOUNCE_S = 0.05
+RPM_AUTO_LOG_THRESHOLD = 250.0
+RPM_AUTO_LOG_STOP_DELAY_S = 12.5
 POWER_HOLD_S = 2.0
 MAX_LIVE_DELTA_POS_UNCERTAINTY_M = 4.0
 MAX_ASCII_BUFFER_BYTES = 16384
@@ -449,7 +416,7 @@ ASCII_MESSAGE_RE = re.compile(r"^VN[A-Z0-9]{2,12}$")
 VN300_BINARY_HEADER = bytes.fromhex("fa 7f f9 1f 4c 00 0d 06 bf a0 04 00 c6 00 1b 06 18 a2 02 00")
 VN300_BINARY_PACKET_LEN = 506
 VN300_BINARY_PAYLOAD_LEN = 484
-RUN_FILE_RE = re.compile(r"^VN300_(\d{4}-\d{2}-\d{2})_RUN(\d{3})_")
+RUN_FILE_RE = re.compile(r"^VN300_(\d{4}-\d{2}-\d{2})_RUN(\d+)(?:_|\.)")
 RUN_METADATA_FIELDS = [
     "session_file",
     "run_id",
@@ -545,7 +512,9 @@ recording_busy = threading.Event()
 capture_guard = None
 web_settings_path = CONFIG_DIR / "settings.json"
 web_effective_settings = {}
+web_effective_can_config = None
 logging_request_generation = 0
+engine_rpm_logging = None
 state_lock = threading.Lock()
 run_metadata_lock = threading.Lock()
 active_log_dir = None
@@ -578,6 +547,10 @@ latest_packet = {
     "capture_queue_depth": 0,
     "capture_queue_peak": 0,
     "capture_queue_full_events": 0,
+    "capture_queue_age_s": 0.0,
+    "capture_peak_age_s": 0.0,
+    "vn300_status": "idle",
+    "vn300_disconnects": 0,
     "parse_source": None,
     "warning": None,
     "log_dir": None,
@@ -796,6 +769,7 @@ def create_boot_log_directory(base_log_dir: Path) -> Path:
         boot_dir = base_log_dir / f"VN300_BOOT_{timestamp}{suffix}"
         try:
             boot_dir.mkdir(parents=True, exist_ok=False)
+            sync_directory(base_log_dir)
             return boot_dir
         except FileExistsError:
             continue
@@ -898,15 +872,12 @@ def free_space_bytes(path: Path) -> int:
 
 def write_session_metadata(path: Path, metadata: dict):
     tmp_path = path.with_suffix(".tmp")
-    tmp_path.write_text(json.dumps(metadata, indent=2, sort_keys=True), encoding="utf-8")
+    with tmp_path.open('w', encoding='utf-8') as stream:
+        json.dump(metadata, stream, indent=2, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
     tmp_path.replace(path)
-
-
-def buffered_capture_checkpoint(raw_file, csv_outputs, binary_outputs):
-    """Flush Python buffers without forcing active capture data to disk."""
-    raw_file.flush()
-    csv_outputs.flush(sync=False)
-    binary_outputs.flush(sync=False)
+    sync_directory(path.parent)
 
 
 def write_run_metadata_csv(log_dir: Path, row: dict):
@@ -1025,82 +996,11 @@ def matching_can_specs(signal_map, msg):
     return matches
 
 
-class CanCsvWriter:
-    def __init__(self, log_dir: Path, file_prefix: str):
-        self.raw_path = log_dir / f"{file_prefix}_MOTEC_RAW_CAN.csv"
-        self.channels_path = log_dir / f"{file_prefix}_MOTEC_CHANNELS.csv"
-        self.raw_file = self.raw_path.open("w", newline="", buffering=FILE_BUFFER_BYTES)
-        self.channel_file = self.channels_path.open("w", newline="", buffering=FILE_BUFFER_BYTES)
-        self.raw_writer = csv.writer(self.raw_file)
-        self.channel_writer = csv.writer(self.channel_file)
-        self.raw_writer.writerow([
-            "Pi_Logger_Elapsed_Time_s",
-            "System_Time_ISO",
-            "CAN_Interface",
-            "CAN_ID",
-            "DLC",
-            "Data_Hex",
-            "Is_Extended_ID",
-            "Is_Error_Frame",
-        ])
-        self.channel_writer.writerow([
-            "Pi_Logger_Elapsed_Time_s",
-            "System_Time_ISO",
-            "CAN_ID",
-            "Channel",
-            "Value",
-            "Unit",
-            "Raw_Value",
-        ])
-        logging.info("CAN raw CSV output: %s", self.raw_path)
-        logging.info("CAN decoded CSV output: %s", self.channels_path)
-
-    def write_raw(self, elapsed_s: float, interface_name: str, msg):
-        timestamp = dt.datetime.now().isoformat(timespec="milliseconds")
-        data_hex = bytes(msg.data).hex(" ").upper()
-        self.raw_writer.writerow([
-            f"{elapsed_s:.6f}",
-            timestamp,
-            interface_name,
-            f"0x{msg.arbitration_id:X}",
-            len(msg.data),
-            data_hex,
-            bool(msg.is_extended_id),
-            bool(getattr(msg, "is_error_frame", False)),
-        ])
-
-    def write_channels(self, elapsed_s: float, msg, decoded_rows: list[tuple[dict, int, float]]):
-        timestamp = dt.datetime.now().isoformat(timespec="milliseconds")
-        for spec, raw_value, physical_value in decoded_rows:
-            self.channel_writer.writerow([
-                f"{elapsed_s:.6f}",
-                timestamp,
-                f"0x{msg.arbitration_id:X}",
-                spec["channel"],
-                f"{physical_value:.6f}",
-                spec["unit"],
-                raw_value,
-            ])
-
-    def flush(self, sync: bool = True):
-        for file_obj in (self.raw_file, self.channel_file):
-            file_obj.flush()
-            if sync:
-                os.fsync(file_obj.fileno())
-
-    def close(self):
-        for file_obj in (self.raw_file, self.channel_file):
-            try:
-                file_obj.flush()
-                os.fsync(file_obj.fileno())
-            finally:
-                file_obj.close()
-
-
-# Latest values only: recording still writes every CAN frame to the original CSVs.
+# Latest values only; the raw CAN recording retains every frame.
 CAN_LIVE_FRAME_LIMIT = 2048
 CAN_LIVE_SIGNAL_LIMIT = 8192
 can_live_lock = threading.Lock()
+can_connection_lock = threading.Lock()
 can_live_frames = {}
 can_live_signals = {}
 can_live_evictions = 0
@@ -1281,30 +1181,208 @@ def can_effective_bitrate(config):
     return 0
 
 
+def find_engine_rpm_source(database, signal_map):
+    # Select one actual engine-speed channel, never a limiter or warning.
+    priorities = {'enginespeed': 0, 'enginerpm': 1, 'rpm': 2, 'vcsenginespeed': 3}
+    units = {'': 1.0, 'rpm': 1.0, 'rev/min': 1.0, 'r/min': 1.0,
+             'rad/s': 60 / math.tau, 'deg/s': 1 / 6}
+    if database is not None:
+        signals = ((message.frame_id, message.is_extended_frame, signal.name, signal.unit or '')
+                   for message in database.messages for signal in message.signals)
+    else:
+        signals = ((can_id, spec.get('extended', False), spec['channel'], spec.get('unit', ''))
+                   for can_id, specs in signal_map.items() for spec in specs)
+    candidates = []
+    for can_id, extended, channel, unit in signals:
+        name = re.sub(r'[^a-z0-9]', '', channel.lower())
+        scale = units.get(unit.strip().lower())
+        if name in priorities and scale is not None:
+            candidates.append((priorities[name], can_id, extended, channel, scale))
+    if not candidates:
+        return None
+    _, can_id, extended, channel, scale = min(candidates)
+    return can_id, extended, channel, scale
+
+
+def validate_rpm_auto_logging(threshold_rpm, stop_delay_s):
+    if threshold_rpm is None or not math.isfinite(threshold_rpm) or threshold_rpm <= 0:
+        raise ValueError('Automatic logging RPM must be positive and finite')
+    if stop_delay_s is None or not math.isfinite(stop_delay_s) or stop_delay_s < 0:
+        raise ValueError('Automatic logging stop delay must be nonnegative and finite')
+
+
+class EngineRpmLoggingController:
+    """Share RPM state across idle, setup and recording CAN receivers.
+
+    All state uses acquisition_lock so manual commands win atomically. Manual
+    ON holds recording; manual OFF inhibits a restart until low RPM or silence.
+    """
+    def __init__(self, threshold_rpm=RPM_AUTO_LOG_THRESHOLD, stop_delay_s=RPM_AUTO_LOG_STOP_DELAY_S):
+        validate_rpm_auto_logging(threshold_rpm, stop_delay_s)
+        self.threshold_rpm = threshold_rpm
+        self.stop_delay_s = stop_delay_s
+        self.source = None
+        self.last_sample = None
+        self.below_since = None
+        self.manual_override = None
+        self.transport_available = None
+
+    def set_source(self, source):
+        with acquisition_lock:
+            if source != self.source:
+                self.source = source
+                self.last_sample = None
+                self.below_since = None
+
+    def observe(self, msg, decoded_rows, now=None):
+        source = self.source
+        if source is None or (msg.arbitration_id, bool(msg.is_extended_id)) != source[:2]:
+            return
+        now = time.monotonic() if now is None else now
+        with acquisition_lock:
+            if stop_requested.is_set() or self.source != source:
+                return
+            _, _, channel, scale = source
+            for spec, _, value in decoded_rows:
+                if spec['channel'] != channel:
+                    continue
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                    continue
+                rpm = value * scale
+                self.last_sample = now
+                if rpm >= self.threshold_rpm:
+                    self.below_since = None
+                    if self.manual_override is None:
+                        _set_logging_request_locked(True)
+                else:
+                    if self.below_since is None:
+                        self.below_since = now
+                    if self.manual_override is False:
+                        self.manual_override = None
+                break
+
+    def set_transport(self, available):
+        with acquisition_lock:
+            if available and self.transport_available is False and self.last_sample is not None:
+                self.last_sample = time.monotonic()
+                self.below_since = None
+            self.transport_available = available
+
+    def readiness(self, now):
+        with acquisition_lock:
+            age = None if self.last_sample is None else max(0.0, now - self.last_sample)
+            return {'mapped': self.source is not None, 'age_s': age,
+                    'armed': self.source is not None and self.manual_override is None}
+
+    def poll(self, now=None):
+        now = time.monotonic() if now is None else now
+        with acquisition_lock:
+            if stop_requested.is_set() or self.last_sample is None or self.transport_available is False:
+                return
+            # ECU power loss may stop RPM messages entirely. Other CAN traffic
+            # must not keep a stale high RPM alive indefinitely.
+            deadline = (self.below_since + self.stop_delay_s if self.below_since is not None
+                        else self.last_sample + max(1.0, self.stop_delay_s))
+            if now >= deadline:
+                if self.manual_override is False:
+                    self.manual_override = None
+                if self.manual_override is None:
+                    _set_logging_request_locked(False)
+
+    def run(self):
+        while not stop_requested.wait(0.1):
+            self.poll()
+
+
+@contextmanager
+def monitor_idle_can(config):
+    """Listen without files, then release the adapter before acquisition."""
+    idle_stop = threading.Event()
+    thread = None
+
+    def receive():
+        while not stop_requested.is_set() and not idle_stop.is_set():
+            run_can_logger(config, time.monotonic(), idle_stop)
+            if idle_stop.wait(RECONNECT_DELAY_S):
+                break
+
+    if config.get('enabled'):
+        thread = threading.Thread(target=receive, name='can-idle-monitor', daemon=True)
+        thread.start()
+    try:
+        yield
+    finally:
+        idle_stop.set()
+        if thread:
+            thread.join(timeout=2)
+            if thread.is_alive():
+                logging.warning('Idle CAN receiver is slow to close; the next receiver will wait for it')
+
+
+def can_receive_elapsed(msg, received, wall_to_mono, session_start):
+    """Use credible backend receive timestamps and fall back to Pi monotonic receipt."""
+    stamp = getattr(msg, 'timestamp', None)
+    if isinstance(stamp, (int, float)) and math.isfinite(stamp) and stamp > 0:
+        mapped = stamp + wall_to_mono
+        if -0.005 <= received - mapped <= 1.0:
+            return max(0.0, min(mapped, received) - session_start), True
+    return max(0.0, received - session_start), False
+
+
+def fixed_can_layouts(database, signal_map):
+    """Write fixed-layout messages as one row and keep multiplexed signals independent."""
+    layouts = {}
+    if database is not None:
+        for msg in database.messages:
+            if len(msg.signals) > 1 and not msg.is_multiplexed():
+                layouts[msg.frame_id, msg.is_extended_frame] = {s.name: s.unit or '' for s in msg.signals}
+        return layouts
+    for frame_id, specs in signal_map.items():
+        for extended in (False, True):
+            selected = [s for s in specs if s.get('extended', False) == extended]
+            units = {s['channel']: s['unit'] for s in selected}
+            if len(units) == len(selected) > 1 and all(s.get('multiplexer_value') is None for s in selected):
+                layouts[frame_id, extended] = units
+    return layouts
+
+
 def run_can_logger(
     config: dict,
-    log_dir: Path,
-    file_prefix: str,
     session_start_monotonic: float,
     stop_event: threading.Event,
+    *,
+    recording: Optional[LdCapture] = None,
 ):
     if not config.get("enabled"):
         update_can_status(enabled=False, status="disabled")
         return
     if can is None:
-        update_can_status(enabled=True, status="python-can missing", decode_errors=1)
+        update_can_status(enabled=True, status="python-can missing", decode_errors=1, write_error="")
         logging.error("CAN logging requested but python-can is not installed")
         return
+    while not can_connection_lock.acquire(timeout=0.1):
+        if stop_requested.is_set() or stop_event.is_set():
+            return
 
-    interface_name = config["channel"]
-    writers = None
+    raw_can = None
     bus = None
     frames = 0
     decoded_frames = 0
     decode_errors = 0
+    reconnects = backend_timestamps = receipt_timestamps = 0
+    last_elapsed = 0.0
+    before = time.monotonic()
+    wall = time.time()
+    wall_to_mono = (before + time.monotonic()) / 2 - wall
     try:
         database = load_can_database(config.get("dbc"))
         signal_map = {} if database is not None else load_can_signal_map(config.get("signal_map"))
+        layouts = fixed_can_layouts(database, signal_map) if recording else {}
+        if engine_rpm_logging:
+            source = find_engine_rpm_source(database, signal_map)
+            engine_rpm_logging.set_source(source)
+            if source is None:
+                logging.warning('Automatic logging needs an Engine_Speed, Engine_RPM or RPM channel in the CAN decoder')
         bus_kwargs = {
             **config.get("bus_options", {}),
             "interface": config["interface"],
@@ -1313,37 +1391,75 @@ def run_can_logger(
         }
         if config.get("bitrate"):
             bus_kwargs["bitrate"] = config["bitrate"]
-        bus = can.Bus(**bus_kwargs)
-        writers = CanCsvWriter(log_dir, file_prefix)
+        if recording:
+            raw_path = recording.path.with_name(recording.path.stem + "_MOTEC_RAW_CAN.blf")
+            wall_start = recording.started_at.timestamp()
+            raw_can = can.BLFWriter(str(raw_path), compression_level=1)
+            logging.info("CAN raw binary output: %s", raw_path)
         reset_can_live()
         update_can_status(
             enabled=True,
-            status="online",
-            capturing=True,
+            status="connecting",
+            capturing=False,
+            recording=recording is not None,
             bitrate=can_effective_bitrate(config),
             decoder='DBC' if database is not None else 'MoTeC M1 reference' if any(s.get('reference') for items in signal_map.values() for s in items) else 'CSV map' if signal_map else 'Raw only',
             channel=config["channel"],
             frames=0,
             decoded_frames=0,
             decode_errors=0,
+            reconnects=0,
+            backend_timestamps=0,
+            receipt_timestamps=0,
             last_id=None,
             last_age_s=None,
+            write_error="",
         )
         logging.info(
-            "CAN logging enabled: interface=%s channel=%s bitrate=%s signals=%d",
+            "CAN %s enabled: interface=%s channel=%s bitrate=%s signals=%d",
+            "logging" if recording else "live stream",
             config["interface"],
             config["channel"],
             config.get("bitrate") or "",
             sum(len(items) for items in signal_map.values()),
         )
         while not stop_requested.is_set() and not stop_event.is_set():
-            msg = bus.recv(timeout=0.2)
-            if msg is None:
-                update_can_status(status="online")
+            try:
+                if bus is None:
+                    bus = can.Bus(**bus_kwargs)
+                    if engine_rpm_logging:
+                        engine_rpm_logging.set_transport(True)
+                    update_can_status(status='online', capturing=True)
+                msg = bus.recv(timeout=0.2)
+            except Exception as exc:
+                if bus is not None:
+                    try:
+                        bus.shutdown()
+                    except Exception:
+                        logging.debug('CAN disconnect cleanup failed', exc_info=True)
+                    bus = None
+                if engine_rpm_logging:
+                    engine_rpm_logging.set_transport(False)
+                reconnects += 1
+                update_can_status(status=f'disconnected: {exc}', capturing=False, reconnects=reconnects)
+                if reconnects == 1:
+                    logging.warning('CAN unavailable; trying to reconnect: %s', exc)
+                if not recording and not setup_stream_requested.is_set():
+                    return  # The idle monitor owns idle reconnects.
+                stop_event.wait(RECONNECT_DELAY_S)
                 continue
-            elapsed_s = time.monotonic() - session_start_monotonic
+            if msg is None:
+                continue
+            received = time.monotonic()
+            elapsed_s, from_backend = can_receive_elapsed(msg, received, wall_to_mono, session_start_monotonic)
+            elapsed_s = last_elapsed = max(last_elapsed, elapsed_s)
+            backend_timestamps += from_backend
+            receipt_timestamps += not from_backend
             frames += 1
-            writers.write_raw(elapsed_s, interface_name, msg)
+            if raw_can:
+                raw_msg = copy(msg)
+                raw_msg.timestamp = wall_start + elapsed_s
+                raw_can.on_message_received(raw_msg)
             decoded_rows = []
             if database is not None:
                 try:
@@ -1366,7 +1482,19 @@ def run_can_logger(
                     logging.warning("CAN decode failed for %s: %s", spec["channel"], exc)
             if decoded_rows:
                 decoded_frames += 1
-                writers.write_channels(elapsed_s, msg, decoded_rows)
+                if recording:
+                    frame = (msg.arbitration_id, bool(msg.is_extended_id))
+                    units = layouts.get(frame)
+                    if units is None:
+                        for spec, _, physical_value in decoded_rows:
+                            name, unit = spec["channel"], spec["unit"]
+                            recording.append("C", elapsed_s, {name: physical_value}, units={name: unit}, key=(*frame, name, unit))
+                    else:
+                        values = dict.fromkeys(units)
+                        values.update((spec['channel'], value) for spec, _, value in decoded_rows)
+                        recording.append("C", elapsed_s, values, units=units, key=frame)
+            if engine_rpm_logging:
+                engine_rpm_logging.observe(msg, decoded_rows)
             update_can_live(msg, decoded_rows)
             update_can_status(
                 enabled=True,
@@ -1375,22 +1503,34 @@ def run_can_logger(
                 frames=frames,
                 decoded_frames=decoded_frames,
                 decode_errors=decode_errors,
+                backend_timestamps=backend_timestamps,
+                receipt_timestamps=receipt_timestamps,
                 last_id=f"0x{msg.arbitration_id:X}",
-                _last_monotonic=time.monotonic(),
+                _last_monotonic=received,
             )
     except Exception as exc:
         decode_errors += 1
-        update_can_status(enabled=True, status=f"error: {exc}", decode_errors=decode_errors)
+        update_can_status(enabled=True, status=f"error: {exc}", decode_errors=decode_errors,
+                          write_error=str(exc) if recording and isinstance(exc, OSError) else "")
         logging.error("CAN logger stopped: %s", exc)
     finally:
-        update_can_status(capturing=False)
-        if writers:
-            writers.close()
-        if bus:
-            try:
-                bus.shutdown()
-            except Exception:
-                pass
+        try:
+            update_can_status(capturing=False, recording=False)
+            if raw_can:
+                try:
+                    raw_can.stop()
+                    with raw_path.open("rb") as stream:
+                        os.fsync(stream.fileno())
+                except Exception as exc:
+                    update_can_status(status=f"error: {exc}", write_error=str(exc))
+                    logging.error("CAN raw binary close failed: %s", exc)
+            if bus:
+                try:
+                    bus.shutdown()
+                except Exception:
+                    logging.debug('CAN shutdown failed', exc_info=True)
+        finally:
+            can_connection_lock.release()
 
 
 def set_latest_warning(message: Optional[str]):
@@ -1418,52 +1558,13 @@ def increment_binary_resync_bytes(count: int):
         latest_packet["binary_resync_bytes"] += count
 
 
-def update_capture_health(depth: int, peak: int, full_events: int):
+def update_capture_health(depth: int, peak: int, full_events: int, age: float):
     with state_lock:
         latest_packet["capture_queue_depth"] = depth
-        latest_packet["capture_queue_peak"] = peak
+        latest_packet["capture_queue_peak"] = max(latest_packet["capture_queue_peak"], peak)
         latest_packet["capture_queue_full_events"] = full_events
-
-
-def publish_live_binary_fields(status: str, logging_active: bool, session: str, fields: dict, captured_at: float):
-    """Publish the newest decoded sample without waiting for durable logging.
-
-    Packet counters remain owned by the FIFO logging consumer so session
-    metadata still describes persisted data, not dashboard publications.
-    """
-    sample_time = fields.get("Pi_Elapsed_Time_s")
-    with state_lock:
-        latest_packet.update({
-            "status": status,
-            "logging": logging_active,
-            "session": session,
-            "message_type": "BINARY",
-            "fields": fields,
-            "checksum_ok": bool(fields.get("Checksum_OK")),
-            "updated_monotonic": time.monotonic(),
-            "live_capture_monotonic": captured_at,
-            "parse_source": "binary",
-        })
-    if sample_time is not None:
-        update_timing(sample_time, fields)
-
-
-def publish_live_ascii(status: str, logging_active: bool, session: str, parsed: dict, elapsed_s: float, captured_at: float):
-    fields = values_as_fields(parsed)
-    fields["Sample_Time_s"] = elapsed_s
-    with state_lock:
-        latest_packet.update({
-            "status": status,
-            "logging": logging_active,
-            "session": session,
-            "message_type": parsed["message_type"],
-            "fields": fields,
-            "checksum_ok": parsed["checksum_ok"],
-            "updated_monotonic": time.monotonic(),
-            "live_capture_monotonic": captured_at,
-            "parse_source": "ascii",
-        })
-    update_timing(elapsed_s, fields)
+        latest_packet["capture_queue_age_s"] = age
+        latest_packet["capture_peak_age_s"] = max(latest_packet["capture_peak_age_s"], age)
 
 
 def reset_latest_for_session(session_name: str):
@@ -1494,6 +1595,10 @@ def reset_latest_for_session(session_name: str):
             "capture_queue_depth": 0,
             "capture_queue_peak": 0,
             "capture_queue_full_events": 0,
+            "capture_queue_age_s": 0.0,
+            "capture_peak_age_s": 0.0,
+            "vn300_disconnects": 0,
+            "vn300_status": "connecting",
             "parse_source": None,
             "warning": None,
         })
@@ -1527,6 +1632,10 @@ def reset_latest_for_setup_stream():
             "capture_queue_depth": 0,
             "capture_queue_peak": 0,
             "capture_queue_full_events": 0,
+            "capture_queue_age_s": 0.0,
+            "capture_peak_age_s": 0.0,
+            "vn300_disconnects": 0,
+            "vn300_status": "connecting",
             "parse_source": None,
             "warning": None,
         })
@@ -1588,11 +1697,6 @@ def field_names_for(message_type: str, count: int):
     return [known[i] if i < len(known) else f"Field_{i + 1}" for i in range(count)]
 
 
-def safe_filename_part(value: str) -> str:
-    cleaned = "".join(char if char.isalnum() or char in ("-", "_") else "_" for char in value)
-    return cleaned[:32] or "UNKNOWN"
-
-
 def parse_ascii_line(line: str):
     text = line.strip("\x00\r\n ")
     if not text.startswith("$"):
@@ -1640,14 +1744,13 @@ def vn_utc_dict(raw: bytes):
 class SerialChunkCapture:
     """Continuously drain the serial port into a bounded in-memory queue.
 
-    Disk writes, CSV formatting, dashboard updates, and fsync operations run on
+    Disk writes, channel encoding, dashboard updates, and fsync operations run on
     the consumer thread. Keeping them out of this reader prevents short storage
     stalls from overflowing the kernel/USB serial buffers.
     """
 
-    def __init__(self, serial_port, should_stop, max_queue_chunks: int = CAPTURE_QUEUE_MAX_CHUNKS, on_chunk=None):
+    def __init__(self, serial_port, should_stop, max_queue_chunks: int = CAPTURE_QUEUE_MAX_CHUNKS):
         self.serial_port = serial_port
-        self.on_chunk = on_chunk
         self.should_stop = should_stop
         self.queue = queue.Queue(maxsize=max_queue_chunks)
         self.stop_event = threading.Event()
@@ -1681,16 +1784,12 @@ class SerialChunkCapture:
     def _run(self):
         try:
             while not self.stop_event.is_set() and not self.should_stop():
-                chunk = self.serial_port.read(READ_SIZE)
+                available = getattr(self.serial_port, 'in_waiting', CAPTURE_READ_BYTES)
+                size = min(CAPTURE_READ_BYTES, max(1, available))
+                chunk = self.serial_port.read(size)
                 if not chunk:
                     continue
                 captured_at = time.monotonic()
-                if self.on_chunk is not None:
-                    try:
-                        self.on_chunk(captured_at, chunk)
-                    except Exception:
-                        # Live publication must never interrupt raw capture.
-                        logging.exception("Live serial parser failed")
                 while not self.stop_event.is_set():
                     try:
                         self.queue.put((captured_at, chunk), timeout=0.05)
@@ -1702,48 +1801,92 @@ class SerialChunkCapture:
             self.error = exc
 
 
-class LiveChunkParser:
-    """Parse serial data on the reader path and publish only current telemetry.
+class RecordingSerial:
+    """Drain a brief serial backlog and reconnect within the same recording."""
 
-    Durable capture remains FIFO and loss-accounted. This parser has no file
-    writes and is intentionally independent from that backlog.
-    """
-    def __init__(self, session_name: str, start_time: float, parse_mode: str):
-        self.session_name = session_name
-        self.start_time = start_time
-        self.parse_mode = parse_mode
-        self.binary_buffer = bytearray()
-        self.line_buffer = bytearray()
-        self.binary_active = False
+    def __init__(self, port, baud, resolve_port, should_stop):
+        self.port = port
+        self.baud = baud
+        self.resolve_port = resolve_port
+        self.should_stop = should_stop
+        self.stack = ExitStack()
+        self.reader = None
+        self.retry_at = 0.0
+        self.generation = 0
+        self.previous_full_events = 0
+        self.disconnects = 0
+        self.status = 'connecting'
 
-    def feed(self, captured_at: float, chunk: bytes):
-        if self.parse_mode in ("auto", "binary"):
-            self.binary_buffer.extend(chunk)
-            packets, _crc_errors, _skipped = extract_vn300_binary_packets(self.binary_buffer)
-            for packet in packets:
-                try:
-                    fields = parse_vn300_binary_packet(packet)
-                except (struct.error, IndexError, KeyError):
-                    continue
-                if fields:
-                    self.binary_active = True
-                    publish_live_binary_fields("logging", True, self.session_name, fields, captured_at)
-        parse_ascii = self.parse_mode == "ascii" or (self.parse_mode == "auto" and not self.binary_active)
-        if not parse_ascii:
-            return
-        if b"$VN" in chunk and not self.line_buffer:
-            self.line_buffer.extend(chunk[chunk.find(b"$VN"):])
-        elif self.line_buffer or b"$VN" in chunk:
-            self.line_buffer.extend(chunk)
-        if len(self.line_buffer) > MAX_ASCII_BUFFER_BYTES:
-            start = self.line_buffer.rfind(b"$VN")
-            self.line_buffer = bytearray() if start < 0 else self.line_buffer[start:]
-        while b"\n" in self.line_buffer:
-            line, _, remainder = self.line_buffer.partition(b"\n")
-            self.line_buffer = bytearray(remainder)
-            parsed = parse_ascii_line(line.decode("ascii", errors="ignore"))
-            if parsed:
-                publish_live_ascii("logging", True, self.session_name, parsed, captured_at - self.start_time, captured_at)
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.reader:
+            self.reader.stop()
+            self.reader.join(timeout=2)
+        self.close_port()
+
+    def close_port(self):
+        try:
+            self.stack.close()
+        except OSError as exc:
+            logging.warning('VN300 serial close failed: %s', exc)
+
+    def report(self, status):
+        self.status = status
+        with state_lock:
+            latest_packet.update(vn300_status=status, vn300_disconnects=self.disconnects)
+
+    def close_reader(self):
+        reader = self.reader
+        self.previous_full_events += reader.queue_full_events
+        self.reader = None
+        self.close_port()
+        if reader.error is not None and not isinstance(reader.error, OSError):
+            raise reader.error
+        if not self.should_stop():
+            self.disconnects += 1
+            self.report('disconnected')
+            self.retry_at = time.monotonic() + RECONNECT_DELAY_S
+            logging.warning('VN300 disconnected; continuing run: %s', reader.error)
+
+    def read(self):
+        if self.reader is None and self.should_stop():
+            return None
+        if self.reader is None and time.monotonic() >= self.retry_at:
+            try:
+                port = self.port if self.generation == 0 and self.port else self.resolve_port()
+                # After a failed open, discover the current device on the next attempt.
+                self.port = None
+                if port is None:
+                    raise FileNotFoundError('VN300 serial port unavailable')
+                ser = self.stack.enter_context(serial.Serial(
+                    port=port, baudrate=self.baud, timeout=SERIAL_TIMEOUT_S, bytesize=serial.EIGHTBITS,
+                    parity=serial.PARITY_NONE, stopbits=serial.STOPBITS_ONE))
+                self.reader = SerialChunkCapture(ser, self.should_stop).start()
+                self.generation += 1
+                self.report('waiting for data')
+            except OSError as exc:
+                self.close_port()
+                if self.status != 'disconnected':
+                    logging.warning('VN300 unavailable; continuing run: %s', exc)
+                self.report('disconnected')
+                self.retry_at = time.monotonic() + RECONNECT_DELAY_S
+        if self.reader is None:
+            active_session_stop.wait(SERIAL_TIMEOUT_S)
+            return time.monotonic(), b''
+        reader = self.reader
+        if not reader.is_alive() and reader.empty():
+            self.close_reader()
+            return None if self.should_stop() else (time.monotonic(), b'')
+        try:
+            captured_at, chunk = reader.get(timeout=SERIAL_TIMEOUT_S)
+        except queue.Empty:
+            captured_at, chunk = time.monotonic(), b''
+        update_capture_health(reader.depth(), reader.max_queue_depth,
+                              self.previous_full_events + reader.queue_full_events,
+                              max(0.0, time.monotonic() - captured_at))
+        return captured_at, chunk
 
 
 def vectornav_crc16(data: bytes) -> int:
@@ -1853,8 +1996,8 @@ def add_vec(fields: dict, prefix: str, names: tuple[str, ...], values):
         fields[f"{prefix}_{name}"] = value
 
 
-def parse_vn300_binary_packet(packet: bytes):
-    if not binary_packet_crc_ok(packet):
+def parse_vn300_binary_packet(packet: bytes, *, crc_checked=False):
+    if not crc_checked and not binary_packet_crc_ok(packet):
         return None
 
     payload = packet[len(VN300_BINARY_HEADER):len(VN300_BINARY_HEADER) + VN300_BINARY_PAYLOAD_LEN]
@@ -2344,88 +2487,6 @@ def public_timing_snapshot():
         return snapshot
 
 
-class CsvPacketWriter:
-    def __init__(self, log_dir: Path, file_prefix: str):
-        self.log_dir = log_dir
-        self.file_prefix = file_prefix
-        self.files = {}
-        self.writers = {}
-
-    def write(self, elapsed_s: float, parsed: dict):
-        msg = parsed["message_type"]
-        safe_msg = safe_filename_part(msg)
-        values = parsed["values"]
-        if msg not in self.writers:
-            path = self.log_dir / f"{self.file_prefix}_{safe_msg}.csv"
-            file_obj = path.open("w", newline="", buffering=FILE_BUFFER_BYTES)
-            writer = csv.writer(file_obj)
-            writer.writerow([
-                "Pi_Elapsed_Time_s",
-                *field_names_for(msg, len(values)),
-                "Checksum",
-                "Checksum_OK",
-                "Raw_Line",
-            ])
-            self.files[msg] = file_obj
-            self.writers[msg] = writer
-            logging.info("CSV output: %s", path)
-
-        self.writers[msg].writerow([
-            f"{elapsed_s:.6f}",
-            *values,
-            parsed["checksum"],
-            parsed["checksum_ok"],
-            parsed["raw"],
-        ])
-
-    def flush(self, sync: bool = True):
-        for file_obj in self.files.values():
-            file_obj.flush()
-            if sync:
-                os.fsync(file_obj.fileno())
-
-    def close(self):
-        for file_obj in self.files.values():
-            try:
-                file_obj.flush()
-                os.fsync(file_obj.fileno())
-            finally:
-                file_obj.close()
-
-
-class BinaryCsvWriter:
-    def __init__(self, log_dir: Path, file_prefix: str):
-        self.path = log_dir / f"{file_prefix}_BINARY.csv"
-        self.file_obj = None
-        self.writer = None
-        self.headers = None
-
-    def write(self, elapsed_s: float, fields: dict):
-        if self.writer is None:
-            self.headers = ["Pi_Logger_Elapsed_Time_s", *fields.keys()]
-            self.file_obj = self.path.open("w", newline="", buffering=FILE_BUFFER_BYTES)
-            self.writer = csv.DictWriter(self.file_obj, fieldnames=self.headers, extrasaction="ignore")
-            self.writer.writeheader()
-            logging.info("Binary CSV output: %s", self.path)
-        row = {"Pi_Logger_Elapsed_Time_s": f"{elapsed_s:.6f}"}
-        row.update(fields)
-        self.writer.writerow(row)
-
-    def flush(self, sync: bool = True):
-        if self.file_obj:
-            self.file_obj.flush()
-            if sync:
-                os.fsync(self.file_obj.fileno())
-
-    def close(self):
-        if self.file_obj:
-            try:
-                self.file_obj.flush()
-                os.fsync(self.file_obj.fileno())
-            finally:
-                self.file_obj.close()
-
-
 def update_latest(
     status: str,
     logging_active: bool,
@@ -2437,6 +2498,7 @@ def update_latest(
     allow_timing: bool = True,
     timing_active: bool = True,
     publish: bool = True,
+    captured_at: Optional[float] = None,
 ):
     fields_for_timing = None
     with state_lock:
@@ -2454,6 +2516,7 @@ def update_latest(
                 latest_packet["fields"] = fields
                 latest_packet["checksum_ok"] = parsed["checksum_ok"]
                 latest_packet["updated_monotonic"] = time.monotonic()
+                latest_packet["live_capture_monotonic"] = captured_at
                 latest_packet["parse_source"] = "ascii"
             latest_packet["ascii_packets"] += 1
             if allow_timing and publish:
@@ -2475,6 +2538,7 @@ def update_latest_fields(
     binary_bytes: Optional[int] = None,
     timing_active: bool = True,
     publish: bool = True,
+    captured_at: Optional[float] = None,
 ):
     sample_time = fields.get("Pi_Elapsed_Time_s")
     with state_lock:
@@ -2488,6 +2552,7 @@ def update_latest_fields(
             latest_packet["fields"] = fields
             latest_packet["checksum_ok"] = bool(fields.get("Checksum_OK"))
             latest_packet["updated_monotonic"] = time.monotonic()
+            latest_packet["live_capture_monotonic"] = captured_at
             latest_packet["parse_source"] = "binary"
         latest_packet["binary_packets"] += 1
         if isinstance(sample_time, (int, float)) and math.isfinite(sample_time):
@@ -2521,18 +2586,27 @@ def update_latest_fields(
         update_timing(sample_time, fields)
 
 
-def run_setup_stream(port: str, baud: int, parse_mode: str = "auto"):
-    """Publish live VN-300 fields without creating a run or writing files."""
+def run_setup_stream(port: str, baud: int, parse_mode: str = "auto", can_config: Optional[dict] = None):
+    """Publish live VN-300 and CAN fields without creating a run or files."""
     start_time = time.monotonic()
     byte_count = 0
     binary_byte_count = 0
     binary_active = False
     line_buffer = bytearray()
     binary_buffer = bytearray()
+    can_stop_event = threading.Event()
+    can_thread = None
 
     logging.info("Opening %s at %d baud for non-recording track setup", port, baud)
     reset_latest_for_setup_stream()
     try:
+        if can_config and can_config.get('enabled'):
+            can_thread = threading.Thread(
+                target=run_can_logger,
+                args=(can_config, start_time, can_stop_event),
+                name='can-setup-stream', daemon=True,
+            )
+            can_thread.start()
         with serial.Serial(
             port=port,
             baudrate=baud,
@@ -2551,9 +2625,7 @@ def run_setup_stream(port: str, baud: int, parse_mode: str = "auto"):
                     continue
                 now = time.monotonic()
                 byte_count += len(chunk)
-                binary_byte_count += sum(
-                    1 for byte in chunk if byte not in b"\r\n\t" and (byte < 32 or byte > 126)
-                )
+                binary_byte_count += len(chunk.translate(None, ASCII_LOG_BYTES))
                 if parse_mode in ("auto", "binary"):
                     binary_buffer.extend(chunk)
 
@@ -2566,7 +2638,7 @@ def run_setup_stream(port: str, baud: int, parse_mode: str = "auto"):
                 for packet in packets:
                     parse_failed = False
                     try:
-                        fields = parse_vn300_binary_packet(packet)
+                        fields = parse_vn300_binary_packet(packet, crc_checked=True)
                     except (struct.error, IndexError, KeyError) as exc:
                         fields = None
                         parse_failed = True
@@ -2628,14 +2700,24 @@ def run_setup_stream(port: str, baud: int, parse_mode: str = "auto"):
                         timing_active=False,
                     )
     finally:
+        can_stop_event.set()
+        if can_thread:
+            can_thread.join(timeout=2)
         if not setup_stream_requested.is_set():
             next_status = "starting logging" if logging_requested.is_set() else "idle"
             update_latest(next_status, False)
         logging.info("Non-recording track setup stream closed. Bytes received: %d", byte_count)
 
 
+def sync_checkpoint(raw_file, recording, log_dir, status):
+    os.fsync(raw_file.fileno())
+    recording.flush()
+    write_log_status_file(log_dir, {**status, "last_flush_pi_clock": dt.datetime.now().isoformat(timespec="seconds")})
+    return time.monotonic()
+
+
 def run_session(
-    port: str,
+    port: Optional[str],
     baud: int,
     log_dir: Path,
     base_log_dir: Path,
@@ -2643,6 +2725,7 @@ def run_session(
     can_config: Optional[dict] = None,
     steering: Optional[SteeringReader] = None,
     mass_flow: Optional[MassFlowReader] = None,
+    resolve_port=None,
 ):
     can_config = can_config or {"enabled": False}
     destination_type = log_destination_type(base_log_dir)
@@ -2650,11 +2733,14 @@ def run_session(
     identity = build_run_identity(base_log_dir, metadata_snapshot)
     run_id = identity["run_id"]
     file_prefix = identity["file_prefix"]
-    raw_path = log_dir / f"{file_prefix}_{Path(port).name}.bin"
+    port_label = Path(port).name if port else "VN300"
+    raw_path = log_dir / f"{file_prefix}_{port_label}.bin"
     metadata_path = log_dir / f"{file_prefix}_session_metadata.json"
     session_name = run_id
     start_time = time.monotonic()
-    last_flush = start_time
+    started_at = dt.datetime.now().astimezone()
+    last_checkpoint = start_time
+    checkpoint = None
     byte_count = 0
     binary_byte_count = 0
     binary_active = False
@@ -2664,8 +2750,12 @@ def run_session(
     error_text = None
     line_buffer = bytearray()
     binary_buffer = bytearray()
-    csv_outputs = CsvPacketWriter(log_dir, file_prefix)
-    binary_outputs = BinaryCsvWriter(log_dir, file_prefix)
+    recording = LdCapture(log_dir / f"{file_prefix}.ld", started_at, metadata_snapshot)
+    binary_startup_ns = last_binary_startup_ns = None
+    binary_anchor_s = binary_elapsed_s = 0.0
+    serial_generation = 0
+    vn_offset_min = vn_offset_max = None
+    vn_reanchors = 0
     can_stop_event = threading.Event()
     can_thread = None
     capture = None
@@ -2676,8 +2766,9 @@ def run_session(
         "date": identity["date"],
         "date_source": identity["date_source"],
         "file_prefix": file_prefix,
-        "start_time_local": dt.datetime.now().isoformat(timespec="seconds"),
-        "start_time_pi_clock": dt.datetime.now().isoformat(timespec="seconds"),
+        "start_time_local": started_at.isoformat(timespec="seconds"),
+        "start_time_pi_clock": started_at.isoformat(timespec="seconds"),
+        "log_format": "MoTeC LD",
         "port": port,
         "baud": baud,
         "parse_mode": parse_mode,
@@ -2747,9 +2838,9 @@ def run_session(
 
     try:
         if steering:
-            steering.begin_recording(log_dir, file_prefix, start_time)
+            steering.begin_recording(recording, start_time)
         if mass_flow:
-            mass_flow.begin_recording(log_dir, file_prefix, start_time)
+            mass_flow.begin_recording(recording, start_time)
             metadata["mass_flow"] = mass_flow.snapshot()
         write_session_metadata(metadata_path, metadata)
         write_log_status_file(log_dir, {
@@ -2763,214 +2854,227 @@ def run_session(
             "free_space_start_bytes": start_free,
         })
         set_log_health("writing", last_flush_s=0.0)
+        update_latest("logging", True, session_name)
         if can_config.get("enabled"):
             can_thread = threading.Thread(
                 target=run_can_logger,
-                args=(can_config, log_dir, file_prefix, start_time, can_stop_event),
+                args=(can_config, start_time, can_stop_event),
+                kwargs={"recording": recording},
                 daemon=True,
             )
             can_thread.start()
-        with serial.Serial(
-            port=port,
-            baudrate=baud,
-            timeout=SERIAL_TIMEOUT_S,
-            bytesize=serial.EIGHTBITS,
-            parity=serial.PARITY_NONE,
-            stopbits=serial.STOPBITS_ONE,
-        ) as ser, raw_path.open("ab", buffering=FILE_BUFFER_BYTES) as raw_file:
-            live_parser = LiveChunkParser(session_name, start_time, parse_mode)
-            capture = SerialChunkCapture(
-                ser,
-                lambda: stop_requested.is_set() or active_session_stop.is_set(),
-                on_chunk=lambda captured_at, chunk: live_parser.feed(captured_at, chunk),
-            ).start()
-            try:
-                while capture.is_alive() or not capture.empty():
+        with (
+            RecordingSerial(port, baud, resolve_port or (lambda: port),
+                            lambda: stop_requested.is_set() or active_session_stop.is_set()) as capture,
+            raw_path.open("ab", buffering=0) as raw_file,
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="telemetry-sync") as sync_worker,
+        ):
+            while (record := capture.read()) is not None:
+                captured_at, chunk = record
+                now = time.monotonic()
+                if capture.generation != serial_generation:
+                    serial_generation = capture.generation
+                    line_buffer.clear()
+                    binary_buffer.clear()
+                    binary_startup_ns = last_binary_startup_ns = None
+                    binary_active = False
+
+                if chunk:
                     try:
-                        captured_at, chunk = capture.get(timeout=0.1)
-                    except queue.Empty:
-                        captured_at, chunk = time.monotonic(), b""
-                    now = time.monotonic()
-
-                    if chunk:
-                        try:
-                            raw_file.write(chunk)
-                        except OSError as exc:
-                            error_text = repr(exc)
-                            stop_reason = "log write error"
-                            set_latest_warning(f"Log write error: {exc}")
-                            set_log_health("write error", write_error=error_text)
-                            logging.error("Raw log write failed: %s", exc)
-                            raise
-                        byte_count += len(chunk)
-                        binary_byte_count += sum(
-                            1 for byte in chunk if byte not in b"\r\n\t" and (byte < 32 or byte > 126)
-                        )
-                        if parse_mode in ("auto", "binary"):
-                            binary_buffer.extend(chunk)
-
-                        packets = []
-                        if parse_mode in ("auto", "binary"):
-                            packets, crc_errors, skipped_bytes = extract_vn300_binary_packets(binary_buffer)
-                            increment_binary_crc_errors(crc_errors)
-                            increment_binary_resync_bytes(skipped_bytes)
-
-                        for packet in packets:
-                            parse_failed = False
-                            try:
-                                fields = parse_vn300_binary_packet(packet)
-                            except (struct.error, IndexError, KeyError) as exc:
-                                fields = None
-                                parse_failed = True
-                                increment_bad_binary_packets()
-                                logging.warning("Binary packet parse failed: %s", exc)
-                            if fields:
-                                binary_active = True
-                                sensor_utc = sensor_utc_datetime_from_fields(fields)
-                                if sensor_utc:
-                                    if first_sensor_utc is None:
-                                        first_sensor_utc = sensor_utc
-                                    last_sensor_utc = sensor_utc
-                                elapsed_s = captured_at - start_time
-                                try:
-                                    binary_outputs.write(elapsed_s, fields)
-                                except OSError as exc:
-                                    error_text = repr(exc)
-                                    stop_reason = "log write error"
-                                    set_latest_warning(f"Binary CSV write error: {exc}")
-                                    set_log_health("write error", write_error=error_text)
-                                    logging.error("Binary CSV write failed: %s", exc)
-                                    raise
-                                update_latest_fields(
-                                    "logging",
-                                    True,
-                                    session_name,
-                                    fields,
-                                    raw_bytes=byte_count,
-                                    binary_bytes=binary_byte_count,
-                                    publish=False,
-                                )
-                            elif not parse_failed:
-                                increment_bad_binary_packets()
-
-                        parse_ascii_this_chunk = parse_mode == "ascii" or (
-                            parse_mode == "auto" and not binary_active
-                        )
-                        if parse_ascii_this_chunk and (b"$VN" in chunk or line_buffer):
-                            if b"$VN" in chunk and not line_buffer:
-                                line_buffer.extend(chunk[chunk.find(b"$VN"):])
-                            else:
-                                line_buffer.extend(chunk)
-
-                            if len(line_buffer) > MAX_ASCII_BUFFER_BYTES:
-                                last_start = line_buffer.rfind(b"$VN")
-                                if last_start >= 0:
-                                    line_buffer = bytearray(line_buffer[last_start:])
-                                else:
-                                    line_buffer.clear()
-
-                            while b"\n" in line_buffer:
-                                line_bytes, _, remainder = line_buffer.partition(b"\n")
-                                line_buffer = bytearray(remainder)
-                                parsed = parse_ascii_line(line_bytes.decode("ascii", errors="ignore"))
-                                if parsed:
-                                    elapsed_s = captured_at - start_time
-                                    try:
-                                        csv_outputs.write(elapsed_s, parsed)
-                                    except OSError as exc:
-                                        error_text = repr(exc)
-                                        stop_reason = "log write error"
-                                        set_latest_warning(f"ASCII CSV write error: {exc}")
-                                        set_log_health("write error", write_error=error_text)
-                                        logging.error("ASCII CSV write failed: %s", exc)
-                                        raise
-                                    allow_ascii_timing = parse_mode == "ascii" or not binary_active
-                                    update_latest(
-                                        "logging",
-                                        True,
-                                        session_name,
-                                        parsed,
-                                        elapsed_s,
-                                        raw_bytes=byte_count,
-                                        binary_bytes=binary_byte_count,
-                                        allow_timing=allow_ascii_timing,
-                                        publish=False,
-                                    )
-                        else:
-                            if binary_active and line_buffer:
-                                line_buffer.clear()
-                            update_latest(
-                                "binary logging" if binary_active else "raw logging",
-                                True,
-                                session_name,
-                                raw_bytes=byte_count,
-                                binary_bytes=binary_byte_count,
-                            )
-
-                    update_capture_health(
-                        capture.depth(), capture.max_queue_depth, capture.queue_full_events
-                    )
-
-                    if now - last_flush < FLUSH_INTERVAL_S:
-                        continue
-                    free_now = free_space_bytes(log_dir)
-                    if free_now < MIN_FREE_SPACE_BYTES:
-                        stop_reason = "low disk space during session"
-                        set_latest_warning(f"Low disk space: {free_now // (1024 * 1024)} MB free")
-                        set_log_health("low disk space", free_space=free_now)
-                        active_session_stop.set()
-                    update_latest(
-                        "binary logging" if binary_active else "logging",
-                        True,
-                        session_name,
-                        raw_bytes=byte_count,
-                        binary_bytes=binary_byte_count,
-                    )
-                    try:
-                        buffered_capture_checkpoint(raw_file, csv_outputs, binary_outputs)
-                        write_log_status_file(log_dir, {
-                            "status": "logging",
-                            "session": session_name,
-                            "log_destination": destination_type,
-                            "log_dir": str(log_dir),
-                            "base_log_dir": str(base_log_dir),
-                            "raw_path": str(raw_path),
-                            "raw_bytes": byte_count,
-                            "binary_bytes_estimate": binary_byte_count,
-                            "capture_queue_depth": capture.depth(),
-                            "capture_queue_peak": capture.max_queue_depth,
-                            "capture_queue_full_events": capture.queue_full_events,
-                            "free_space_bytes": free_now,
-                            "last_flush_pi_clock": dt.datetime.now().isoformat(timespec="seconds"),
-                        })
-                        set_log_health("writing", free_space=free_now, write_error="", last_flush_s=now - start_time)
+                        if raw_file.write(chunk) != len(chunk):
+                            raise OSError("Incomplete VN300 raw write")
                     except OSError as exc:
                         error_text = repr(exc)
                         stop_reason = "log write error"
-                        set_latest_warning(f"Log flush error: {exc}")
+                        set_latest_warning(f"Log write error: {exc}")
                         set_log_health("write error", write_error=error_text)
-                        logging.error("Log flush failed: %s", exc)
+                        logging.error("Raw log write failed: %s", exc)
+                        raise
+                    byte_count += len(chunk)
+                    binary_byte_count += len(chunk.translate(None, ASCII_LOG_BYTES))
+                    if parse_mode in ("auto", "binary"):
+                        binary_buffer.extend(chunk)
+
+                    packets = []
+                    if parse_mode in ("auto", "binary"):
+                        packets, crc_errors, skipped_bytes = extract_vn300_binary_packets(binary_buffer)
+                        increment_binary_crc_errors(crc_errors)
+                        increment_binary_resync_bytes(skipped_bytes)
+                    batch_end_ns = (struct.unpack_from('<Q', packets[-1], len(VN300_BINARY_HEADER))[0]
+                                    if packets else None)
+
+                    for packet in packets:
+                        parse_failed = False
+                        try:
+                            fields = parse_vn300_binary_packet(packet, crc_checked=True)
+                        except (struct.error, IndexError, KeyError) as exc:
+                            fields = None
+                            parse_failed = True
+                            increment_bad_binary_packets()
+                            logging.warning("Binary packet parse failed: %s", exc)
+                        if fields:
+                            if capture.status != "online":
+                                capture.report("online")
+                            binary_active = True
+                            sensor_utc = sensor_utc_datetime_from_fields(fields)
+                            if sensor_utc:
+                                if first_sensor_utc is None:
+                                    first_sensor_utc = sensor_utc
+                                last_sensor_utc = sensor_utc
+                            startup_ns = fields["Binary_TimeStartup_ns"]
+                            if last_binary_startup_ns is None or startup_ns < last_binary_startup_ns:
+                                span_s = max(0.0, (batch_end_ns - startup_ns) / 1e9)
+                                binary_anchor_s = max(captured_at - start_time - span_s, binary_elapsed_s)
+                                binary_startup_ns = startup_ns
+                                vn_reanchors += 1
+                            last_binary_startup_ns = startup_ns
+                            binary_elapsed_s = binary_anchor_s + (startup_ns - binary_startup_ns) / 1e9
+                            receipt_s = captured_at - start_time
+                            receipt_offset = receipt_s - binary_elapsed_s
+                            vn_offset_min = receipt_offset if vn_offset_min is None else min(vn_offset_min, receipt_offset)
+                            vn_offset_max = receipt_offset if vn_offset_max is None else max(vn_offset_max, receipt_offset)
+                            fields["Pi_Elapsed_Time_s"] = binary_elapsed_s
+                            values = {name: value for name, value in fields.items()
+                                      if name != "Pi_Elapsed_Time_s" and isinstance(value, (int, float))}
+                            values["VN300_Receipt_Time_s"] = receipt_s
+                            try:
+                                recording.append("B", binary_elapsed_s, values)
+                            except OSError as exc:
+                                error_text = repr(exc)
+                                stop_reason = "log write error"
+                                set_latest_warning(f"VN300 binary channel write error: {exc}")
+                                set_log_health("write error", write_error=error_text)
+                                logging.error("VN300 binary channel write failed: %s", exc)
+                                raise
+                            update_latest_fields(
+                                "logging",
+                                True,
+                                session_name,
+                                fields,
+                                raw_bytes=byte_count,
+                                binary_bytes=binary_byte_count,
+                                captured_at=captured_at,
+                            )
+                        elif not parse_failed:
+                            increment_bad_binary_packets()
+
+                    parse_ascii_this_chunk = parse_mode == "ascii" or (
+                        parse_mode == "auto" and not binary_active
+                    )
+                    if parse_ascii_this_chunk and (b"$VN" in chunk or line_buffer):
+                        if b"$VN" in chunk and not line_buffer:
+                            line_buffer.extend(chunk[chunk.find(b"$VN"):])
+                        else:
+                            line_buffer.extend(chunk)
+
+                        if len(line_buffer) > MAX_ASCII_BUFFER_BYTES:
+                            last_start = line_buffer.rfind(b"$VN")
+                            if last_start >= 0:
+                                line_buffer = bytearray(line_buffer[last_start:])
+                            else:
+                                line_buffer.clear()
+
+                        while b"\n" in line_buffer:
+                            line_bytes, _, remainder = line_buffer.partition(b"\n")
+                            line_buffer = bytearray(remainder)
+                            parsed = parse_ascii_line(line_bytes.decode("ascii", errors="ignore"))
+                            if parsed:
+                                if capture.status != "online" and parsed["checksum_ok"] is not False:
+                                    capture.report("online")
+                                elapsed_s = captured_at - start_time
+                                try:
+                                    msg = parsed["message_type"]
+                                    values = {name: value if parsed["checksum_ok"] is not False else None
+                                              for name, value in zip(field_names_for(msg, len(parsed["values"])),
+                                                                     parsed["values"])}
+                                    if msg == "VNIMU":
+                                        units = {**{f"Accel_{axis}": "m/s^2" for axis in "XYZ"},
+                                                 **{f"Gyro_{axis}": "rad/s" for axis in "XYZ"},
+                                                 **{f"Mag_{axis}": "gauss" for axis in "XYZ"},
+                                                 "Temp_C": "degC", "Pressure_kPa": "kPa"}
+                                    else:
+                                        units = None
+                                    values["Checksum_OK"] = parsed["checksum_ok"]
+                                    recording.append("I" if msg == "VNINS" else "V", elapsed_s, values, units=units, key=msg)
+                                except OSError as exc:
+                                    error_text = repr(exc)
+                                    stop_reason = "log write error"
+                                    set_latest_warning(f"VN300 ASCII channel write error: {exc}")
+                                    set_log_health("write error", write_error=error_text)
+                                    logging.error("VN300 ASCII channel write failed: %s", exc)
+                                    raise
+                                allow_ascii_timing = parse_mode == "ascii" or not binary_active
+                                update_latest(
+                                    "logging",
+                                    True,
+                                    session_name,
+                                    parsed,
+                                    elapsed_s,
+                                    raw_bytes=byte_count,
+                                    binary_bytes=binary_byte_count,
+                                    allow_timing=allow_ascii_timing,
+                                    captured_at=captured_at,
+                                )
+                    else:
+                        if binary_active and line_buffer:
+                            line_buffer.clear()
+                        update_latest(
+                            "binary logging" if binary_active else "raw logging",
+                            True,
+                            session_name,
+                            raw_bytes=byte_count,
+                            binary_bytes=binary_byte_count,
+                        )
+
+                if checkpoint is not None and checkpoint.done():
+                    try:
+                        completed = checkpoint.result()
+                        set_log_health("writing", last_flush_s=completed - start_time)
+                    except OSError as exc:
+                        error_text = repr(exc)
+                        stop_reason = "log write error"
+                        set_latest_warning(f"Log sync error: {exc}")
+                        set_log_health("write error", write_error=error_text)
                         active_session_stop.set()
-                    last_flush = now
+                    checkpoint = None
+                if (checkpoint is not None or active_session_stop.is_set() or stop_requested.is_set()
+                        or now - last_checkpoint < FLUSH_INTERVAL_S):
+                    continue
+                free_now = free_space_bytes(log_dir)
+                if free_now < MIN_FREE_SPACE_BYTES + recording.bytes_to_finalize():
+                    stop_reason = "low disk space during session"
+                    set_latest_warning(f"Low disk space: {free_now // (1024 * 1024)} MB free")
+                    set_log_health("low disk space", free_space=free_now)
+                    active_session_stop.set()
+                    continue
+                set_log_health("writing", free_space=free_now)
+                checkpoint = sync_worker.submit(sync_checkpoint, raw_file, recording, log_dir, {
+                    "status": "logging",
+                    "session": session_name,
+                    "log_destination": destination_type,
+                    "log_dir": str(log_dir),
+                    "base_log_dir": str(base_log_dir),
+                    "raw_path": str(raw_path),
+                    "raw_bytes": byte_count,
+                    "binary_bytes_estimate": binary_byte_count,
+                    "capture_queue_age_s": latest_packet["capture_queue_age_s"],
+                    "capture_peak_age_s": latest_packet["capture_peak_age_s"],
+                    "free_space_bytes": free_now,
+                })
+                last_checkpoint = now
 
-                if capture.error is not None:
-                    raise capture.error
-            finally:
-                capture.stop()
-                capture.join(timeout=2.0)
-                update_capture_health(
-                    capture.depth(), capture.max_queue_depth, capture.queue_full_events
-                )
-
+            can_stop_event.set()
+            update_latest("finalizing LD", True, session_name)
             try:
-                raw_file.flush()
+                if checkpoint is not None:
+                    checkpoint.result()
                 os.fsync(raw_file.fileno())
             except OSError as exc:
                 error_text = repr(exc)
                 stop_reason = "log write error"
-                set_latest_warning(f"Final raw flush error: {exc}")
+                set_latest_warning(f"Final log sync error: {exc}")
                 set_log_health("write error", write_error=error_text)
-                logging.error("Final raw flush failed: %s", exc)
+                logging.error("Final log sync failed: %s", exc)
     except Exception as exc:
         if error_text is None:
             error_text = repr(exc)
@@ -2980,22 +3084,20 @@ def run_session(
         can_stop_event.set()
         if can_thread:
             can_thread.join(timeout=2.0)
+            if can_thread.is_alive():
+                error_text = error_text or "CAN receiver did not stop before finalization"
+                stop_reason = "log write error"
+                set_log_health("write error", write_error=error_text)
         if steering:
             metadata["steering"] = steering.end_recording()
         if mass_flow:
             metadata["mass_flow"] = mass_flow.end_recording()
         try:
-            csv_outputs.close()
+            recording.finish()
+            if recording.path.is_file():
+                logging.info("MoTeC LD output: %s", recording.path)
         except OSError as exc:
-            logging.error("ASCII CSV close failed: %s", exc)
-            if error_text is None:
-                error_text = repr(exc)
-                stop_reason = "log write error"
-                set_log_health("write error", write_error=error_text)
-        try:
-            binary_outputs.close()
-        except OSError as exc:
-            logging.error("Binary CSV close failed: %s", exc)
+            logging.error("MoTeC LD finalization failed; capture files retained at %s: %s", recording.spool, exc)
             if error_text is None:
                 error_text = repr(exc)
                 stop_reason = "log write error"
@@ -3013,11 +3115,26 @@ def run_session(
                 "binary_effective_hz",
                 "capture_queue_peak",
                 "capture_queue_full_events",
+                "capture_peak_age_s",
+                "vn300_disconnects",
+                "vn300_status",
             ):
                 metadata[key] = latest_packet[key]
             can_state = dict(latest_packet.get("can") or {})
         can_state.pop("_last_monotonic", None)
         metadata["can"] = can_state
+        metadata["timing_quality"] = {
+            "ld": recording.quality,
+            "vn300_clock_anchors": vn_reanchors,
+            "vn300_receipt_offset_min_s": vn_offset_min,
+            "vn300_receipt_offset_max_s": vn_offset_max,
+        }
+        devices = ("steering", "mass_flow", "can") if can_config.get("enabled") else ("steering", "mass_flow")
+        for device in devices:
+            if metadata[device].get("write_error") and error_text is None:
+                error_text = f"{device}: {metadata[device]['write_error']}"
+                stop_reason = "log write error"
+                set_log_health("write error", write_error=error_text)
         metadata["raw_bytes"] = byte_count
         metadata["binary_bytes_estimate"] = binary_byte_count
         try:
@@ -3037,17 +3154,20 @@ def run_session(
             metadata["sensor_date_source"] = "vn300_utc"
         if last_sensor_utc:
             metadata["sensor_end_time_utc"] = last_sensor_utc.isoformat()
-        if shutdown_requested.is_set():
+        if shutdown_requested.is_set() and error_text is None:
             stop_reason = "shutdown requested"
+        if error_text is None and stop_reason in ("log stopped", "shutdown requested") and not recording.path.is_file():
+            stop_reason = "no sensor samples recorded"
+            set_latest_warning("No sensor samples were recorded")
         metadata["stop_reason"] = stop_reason
         metadata["error"] = error_text
-        metadata["clean_stop"] = error_text is None and not stop_reason.startswith("low disk")
+        metadata["clean_stop"] = error_text is None and stop_reason in ("log stopped", "shutdown requested")
 
         if first_sensor_utc:
             sensor_date = first_sensor_utc.strftime("%Y-%m-%d")
             if sensor_date == identity["date"]:
                 identity["date_source"] = "vn300_utc"
-            else:
+            elif recording.path.is_file():
                 final_identity = build_run_identity(base_log_dir, metadata_snapshot, sensor_date, "vn300_utc")
                 rename_results = rename_run_files(log_dir, file_prefix, final_identity["file_prefix"])
                 metadata["post_session_rename"] = rename_results
@@ -3060,7 +3180,7 @@ def run_session(
                     run_id = identity["run_id"]
                     file_prefix = identity["file_prefix"]
                     session_name = run_id
-                    raw_path = log_dir / f"{file_prefix}_{Path(port).name}.bin"
+                    raw_path = log_dir / f"{file_prefix}_{port_label}.bin"
                     metadata_path = log_dir / f"{file_prefix}_session_metadata.json"
 
         metadata["session"] = session_name
@@ -3070,6 +3190,8 @@ def run_session(
         metadata["date_source"] = identity["date_source"]
         metadata["file_prefix"] = file_prefix
         metadata["raw_path"] = str(raw_path)
+        ld_path = log_dir / f"{file_prefix}.ld"
+        metadata["ld_path"] = str(ld_path) if ld_path.is_file() else None
         metadata["metadata_path"] = str(metadata_path)
         try:
             write_session_metadata(metadata_path, metadata)
@@ -3084,6 +3206,7 @@ def run_session(
                 "log_dir": str(log_dir),
                 "base_log_dir": str(base_log_dir),
                 "raw_path": str(raw_path),
+                "ld_path": metadata["ld_path"],
                 "raw_bytes": byte_count,
                 "binary_bytes_estimate": binary_byte_count,
                 "ascii_packets": metadata["ascii_packets"],
@@ -3120,8 +3243,28 @@ def run_session(
     update_latest("idle", False, session_name)
 
 
-def toggle_logging_request(enabled=None):
+def _set_logging_request_locked(enabled):
+    """Change the request with acquisition_lock held by the caller."""
     global logging_request_generation
+    if enabled == logging_requested.is_set():
+        return enabled
+    logging_request_generation += 1
+    if not enabled:
+        logging.info("Logging stop requested")
+        logging_requested.clear()
+        active_session_stop.set()
+    else:
+        logging.info("Logging start requested")
+        setup_stream_requested.clear()
+        # The old run may still be draining/flushing. Only the acquisition
+        # loop may clear its stop signal, after that run has returned.
+        if capture_guard:
+            capture_guard()
+        logging_requested.set()
+    return enabled
+
+
+def toggle_logging_request(enabled=None, *, manual=True):
     with acquisition_lock:
         if stop_requested.is_set():
             if enabled is not None:
@@ -3129,22 +3272,9 @@ def toggle_logging_request(enabled=None):
             return
         if enabled is None:
             enabled = not logging_requested.is_set()
-        if enabled == logging_requested.is_set():
-            return enabled
-        logging_request_generation += 1
-        if not enabled:
-            logging.info("Logging stop requested")
-            logging_requested.clear()
-            active_session_stop.set()
-        else:
-            logging.info("Logging start requested")
-            setup_stream_requested.clear()
-            # The old run may still be draining/flushing. Only the acquisition
-            # loop may clear its stop signal, after that run has returned.
-            if capture_guard:
-                capture_guard()
-            logging_requested.set()
-        return enabled
+        if manual and engine_rpm_logging:
+            engine_rpm_logging.manual_override = enabled
+        return _set_logging_request_locked(enabled)
 
 
 def begin_acquisition():
@@ -3166,6 +3296,9 @@ def finish_acquisition(ran_logging_session, generation):
         recording_busy.clear()
         # A new start request made during flushing belongs to the next run.
         if ran_logging_session and generation == logging_request_generation:
+            if engine_rpm_logging and logging_requested.is_set():
+                # An acquisition fault must not cause an automatic retry loop.
+                engine_rpm_logging.manual_override = False
             logging_requested.clear()
 
 
@@ -3176,11 +3309,12 @@ def install_gpio_callbacks(log_pin: int, power_pin: int, shutdown_command: str):
         logging.warning("gpiozero is not installed; GPIO controls are disabled")
         return None
 
-    def sync_logging(log_switch):
+    def sync_logging(log_switch, *, initial=False):
         if stop_requested.is_set():
             return
         try:
-            toggle_logging_request(log_switch.is_pressed)
+            # Booting with the switch OFF leaves automatic RPM capture armed.
+            toggle_logging_request(log_switch.is_pressed, manual=not initial or log_switch.is_pressed)
         except RuntimeError:
             # Shutdown may begin between checking the flag and taking the lock.
             if not stop_requested.is_set():
@@ -3200,7 +3334,7 @@ def install_gpio_callbacks(log_pin: int, power_pin: int, shutdown_command: str):
     log_switch.when_released = sync_logging
     power_button.when_held = shutdown_pi
     # gpiozero only fires callbacks on changes, so honor an already-ON switch.
-    sync_logging(log_switch)
+    sync_logging(log_switch, initial=True)
     logging.info("GPIO controls enabled: log switch GPIO %d, power button GPIO %d", log_pin, power_pin)
     return log_switch, power_button
 
@@ -3269,7 +3403,7 @@ def write_log_archive(destination):
     def visit(archive, directory_fd, prefix):
         nonlocal count
         for name in sorted(os.listdir(directory_fd)):
-            if name in (".", "..", "") or "/" in name or "\\" in name:
+            if name.endswith(".capture") or name in (".", "..", "") or "/" in name or "\\" in name:
                 continue
             try:
                 info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
@@ -3375,7 +3509,7 @@ def load_settings(path: Path, parser: argparse.ArgumentParser) -> dict:
         raise ValueError(f"Unknown settings: {', '.join(sorted(unknown))}")
     for key, value in list(settings.items()):
         action = actions[key]
-        if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
+        if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction, argparse.BooleanOptionalAction)):
             if type(value) is not bool:
                 raise ValueError(f"{key} must be true or false")
         elif value is not None:
@@ -3422,7 +3556,13 @@ def settings_parser():
     parser.add_argument("--dashboard-host", default="0.0.0.0")
     parser.add_argument("--dashboard-port", type=int, default=8080)
     parser.add_argument("--parse-mode", choices=("auto", "binary", "ascii"), default="auto")
-    parser.add_argument("--can-enable", action="store_true", help="passively log CAN frames during each VN300 logging session")
+    parser.add_argument("--can-enable", action="store_true", help="receive CAN for live monitoring and recording")
+    parser.add_argument("--can-auto-log-enable", action=argparse.BooleanOptionalAction, default=True,
+                        help="Automatically record from engine RPM when CAN is enabled; manual Start/Stop takes priority")
+    parser.add_argument("--can-auto-log-rpm", type=float, default=RPM_AUTO_LOG_THRESHOLD,
+                        help="Engine RPM at or above which automatic recording starts (default: 250)")
+    parser.add_argument("--can-auto-log-stop-delay", type=float, default=RPM_AUTO_LOG_STOP_DELAY_S,
+                        help="Seconds below the RPM threshold before stopping; also stops after RPM messages go silent (default: 12.5)")
     parser.add_argument("--can-profile", type=Path, help="JSON adapter/decode profile; overrides CAN connection/decode flags but does not enable CAN")
     parser.add_argument("--can-dbc", type=Path, help="DBC database; takes precedence over the CSV signal map")
     parser.add_argument("--can-interface", default="socketcan", help="python-can interface type, usually socketcan on Raspberry Pi")
@@ -3438,6 +3578,7 @@ def settings_parser():
 def main(web_server=None):
     global active_log_dir, active_base_log_dir, active_log_destination_type
     global steering_reader, steering_calibration_path, mass_flow_reader
+    global engine_rpm_logging
     parser = settings_parser()
     config_parser = argparse.ArgumentParser(add_help=False)
     config_parser.add_argument("--config", type=Path, default=CONFIG_DIR / "settings.json")
@@ -3448,7 +3589,7 @@ def main(web_server=None):
         parser.error(f"Invalid settings: {exc}")
     parser.set_defaults(**settings)
     args = parser.parse_args(migrate_sensor_arguments(sys.argv[1:]))
-    global web_settings_path, web_effective_settings
+    global web_settings_path, web_effective_settings, web_effective_can_config
     web_settings_path = args.config.resolve()
     web_effective_settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     if args.web_only:
@@ -3462,6 +3603,7 @@ def main(web_server=None):
         return
     try:
         validate_mass_flow_settings(args.mass_flow_i2c_bus, args.mass_flow_sample_hz)
+        validate_rpm_auto_logging(args.can_auto_log_rpm, args.can_auto_log_stop_delay)
     except ValueError as exc:
         parser.error(str(exc))
     if args.steering_baud <= 0:
@@ -3498,6 +3640,9 @@ def main(web_server=None):
         })
     except (OSError, ValueError) as exc:
         parser.error(f"Invalid CAN profile: {exc}")
+    web_effective_can_config = dict(can_config)
+    engine_rpm_logging = (EngineRpmLoggingController(args.can_auto_log_rpm, args.can_auto_log_stop_delay)
+                          if can_config.get('enabled') and args.can_auto_log_enable else None)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
     signal.signal(signal.SIGINT, stop_handler)
@@ -3540,17 +3685,22 @@ def main(web_server=None):
     if args.auto_start and gpio_handles is None:
         toggle_logging_request(True)
 
+    rpm_thread = None
+    if engine_rpm_logging:
+        rpm_thread = threading.Thread(target=engine_rpm_logging.run, name='engine-rpm-logging', daemon=True)
+        rpm_thread.start()
+
     update_latest("idle", False)
     while not stop_requested.is_set():
-        if not wait_for_acquisition_request():
-            break
+        with monitor_idle_can(can_config):
+            if not wait_for_acquisition_request():
+                break
 
-        port = find_serial_port(args.port, args.steering_port)
-        if not port:
-            logging.warning("Serial port not found. Retrying while log request is active...")
-            update_latest("waiting for serial", False)
-            time.sleep(RECONNECT_DELAY_S)
-            continue
+            port = find_serial_port(args.port, args.steering_port)
+            if not port and not logging_requested.is_set():
+                update_latest("waiting for serial", False)
+                time.sleep(RECONNECT_DELAY_S)
+                continue
 
         acquisition = begin_acquisition()
         if acquisition is None:
@@ -3558,9 +3708,10 @@ def main(web_server=None):
         ran_logging_session, generation = acquisition
         try:
             if ran_logging_session:
-                run_session(port, args.baud, active_log_dir, base_log_dir, args.parse_mode, can_config, steering_reader, mass_flow_reader)
-            elif setup_stream_requested.is_set():
-                run_setup_stream(port, args.baud, args.parse_mode)
+                run_session(port, args.baud, active_log_dir, base_log_dir, args.parse_mode, can_config, steering_reader, mass_flow_reader,
+                            lambda: find_serial_port(args.port, args.steering_port))
+            elif port and setup_stream_requested.is_set():
+                run_setup_stream(port, args.baud, args.parse_mode, can_config)
         except serial.SerialException as exc:
             logging.error("Serial error: %s", exc)
             update_latest("serial error", False)
@@ -3574,6 +3725,10 @@ def main(web_server=None):
         finally:
             finish_acquisition(ran_logging_session, generation)
         time.sleep(0.2)
+
+    if rpm_thread:
+        rpm_thread.join(timeout=2)
+    engine_rpm_logging = None
 
     if steering_reader:
         steering_reader.close()

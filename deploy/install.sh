@@ -35,7 +35,7 @@ as_root() {
     fi
 }
 
-for file in app.py logger.py mass_flow.py analysis.py requirements.txt config/VERSION config/settings.json config/motec_can_signal_map.csv config/examples/motec_m1_reference.csv web/index.html web/app.js web/gates.js web/sensors.js web/trace.js web/style.css web/report.css web/assets/team-logo.png web/assets/team-car.jpg web/assets/ou-map.jpg web/assets/riverwind-map.jpg web/assets/map-areas.json README.md docs/SFM3505_SETUP.md arduino/analog_telemetry/analog_telemetry.ino deploy/telemetry.service deploy/vn300-shutdown-sudoers; do
+for file in app.py logger.py mass_flow.py motec_ld.py timeline.py archive_jobs.py analysis.py requirements.txt config/VERSION config/settings.json config/motec_can_signal_map.csv config/examples/motec_m1_reference.csv web/index.html web/app.js web/gates.js web/sensors.js web/trace.js web/timeline.js web/downloads.js web/style.css web/report.css web/assets/team-logo.png web/assets/team-car.jpg web/assets/duck-pond-map.jpg web/assets/ou-map.jpg web/assets/riverwind-map.jpg web/assets/map-areas.json README.md docs/SFM3505_SETUP.md docs/CSV_TO_MOTEC.md arduino/analog_telemetry/analog_telemetry.ino deploy/telemetry.service deploy/vn300-shutdown-sudoers; do
     [ -f "$PACKAGE_ROOT/$file" ] || fail "Package file is missing: $file"
 done
 
@@ -49,7 +49,7 @@ import json
 import pathlib
 import sys
 root = pathlib.Path(sys.argv[1])
-for name in ('app.py', 'logger.py', 'mass_flow.py', 'analysis.py'):
+for name in ('app.py', 'logger.py', 'mass_flow.py', 'motec_ld.py', 'timeline.py', 'archive_jobs.py', 'analysis.py'):
     compile((root / name).read_text(encoding='utf-8'), name, 'exec')
 settings = json.loads((root / 'config/settings.json').read_text())
 if not isinstance(settings, dict):
@@ -210,14 +210,16 @@ as_root systemctl disable --now vn300-dual-logger.service 2>/dev/null || true
 
 log "Installing VN300 logger v$PACKAGE_VERSION to $APP_DIR"
 as_root install -d -o "$APP_USER" -g "$APP_USER" -m 755 "$APP_DIR"
-for file in app.py logger.py mass_flow.py analysis.py requirements.txt README.md; do
+for file in app.py logger.py mass_flow.py motec_ld.py timeline.py archive_jobs.py analysis.py requirements.txt README.md; do
     as_root install -o "$APP_USER" -g "$APP_USER" -m 644 "$PACKAGE_ROOT/$file" "$APP_DIR/$file"
 done
 as_root install -d -o "$APP_USER" -g "$APP_USER" -m 755 "$APP_DIR/web" "$APP_DIR/config" "$APP_DIR/config/examples"
 as_root install -d -o "$APP_USER" -g "$APP_USER" -m 755 "$APP_DIR/docs" "$APP_DIR/arduino" "$APP_DIR/arduino/analog_telemetry"
-as_root install -o "$APP_USER" -g "$APP_USER" -m 644 "$PACKAGE_ROOT/docs/SFM3505_SETUP.md" "$APP_DIR/docs/SFM3505_SETUP.md"
+for file in SFM3505_SETUP.md CSV_TO_MOTEC.md; do
+    as_root install -o "$APP_USER" -g "$APP_USER" -m 644 "$PACKAGE_ROOT/docs/$file" "$APP_DIR/docs/$file"
+done
 as_root install -o "$APP_USER" -g "$APP_USER" -m 644 "$PACKAGE_ROOT/arduino/analog_telemetry/analog_telemetry.ino" "$APP_DIR/arduino/analog_telemetry/analog_telemetry.ino"
-for file in index.html app.js gates.js sensors.js trace.js style.css report.css; do
+for file in index.html app.js gates.js sensors.js trace.js timeline.js downloads.js style.css report.css; do
     as_root install -o "$APP_USER" -g "$APP_USER" -m 644 "$PACKAGE_ROOT/web/$file" "$APP_DIR/web/$file"
 done
 as_root install -d -o "$APP_USER" -g "$APP_USER" -m 755 "$APP_DIR/web/assets" "$APP_DIR/archive" "$APP_DIR/archive/docs"

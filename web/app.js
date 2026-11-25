@@ -70,18 +70,27 @@ function updateTrackLayout(d){
  if(!count&&trackCompletedCount)completed.open=false; else if(count&&!trackCompletedCount)completed.open=true;
  trackCompletedCount=count;
  document.getElementById('completedSummary').textContent=count?`${count} completed`:'No completed runs yet';
- document.getElementById('completedEmpty').hidden=!!count;
+ document.getElementById('completedTable').hidden=!count;
  const faults=[];
  if(['error','write error','low disk space'].includes(d.log_health)&&!d.log_write_error)faults.push(`Log: ${d.log_health}`);
  if((d.logging||d.setup_streaming)&&Number.isFinite(age)&&age>=2)faults.push(`Sensor data stale · ${fmt(age,1)} s old`);
  if(d.binary_crc_errors)faults.push(`${d.binary_crc_errors} CRC errors`);
  if(d.binary_time_gaps)faults.push(`${d.binary_time_gaps} sample gaps`);
- if(d.capture_queue_full_events)faults.push(`${d.capture_queue_full_events} queue overflows`);
+ if(d.capture_queue_full_events)faults.push(`${d.capture_queue_full_events} queue full events`);
+ if(d.capture_queue_age_s>=.25)faults.push(`VN300 backlog · ${fmt(d.capture_queue_age_s,2)} s`);
  const fault=document.getElementById('trackFaults');
  const text=faults.join(' · '); if(fault.textContent!==text)fault.textContent=text; fault.hidden=!text;
  const alertCount=faults.length+Number(!!(d.warning||d.log_write_error)), health=document.getElementById('trackHealth');
  health.textContent=alertCount?`${alertCount} ${alertCount===1?'alert':'alerts'}`:Number.isFinite(age)&&age<2?('Receiving'+(d.binary_effective_hz>0?` · ${fmt(d.binary_effective_hz,1)} Hz`:'')):(d.logging||d.setup_streaming)?'Waiting for sensor data':'Idle';
  health.className='track-disclosure-status'+(alertCount?' bad':'');
+ const readiness=d.readiness, runReady=document.getElementById('runReadiness');
+ if(readiness){
+  const title={ready:'Ready to record',check:'Check before recording',bench:'Bench mode'}[readiness.state];
+  const label=d.logging?'Recording sensors':title;
+  const summary=[label,...readiness.issues,...readiness.notes].filter(Boolean).join(' · ');
+  if(runReady.textContent!==summary)runReady.textContent=summary;
+  runReady.className='track-timing-status'+(readiness.state==='check'?' needs-setup':'');
+ }
 }
 function showLogControl(requested){
  logRequested=!!requested;
@@ -108,6 +117,7 @@ async function tick(){
  const started=performance.now(),controller=new AbortController();
  const timeout=setTimeout(()=>controller.abort(),2000);
  try{const r=await fetch('/api/latest',{cache:'no-store',signal:controller.signal}); if(!r.ok)throw new Error('Telemetry request failed'); const d=await r.json(); const f=d.fields||{},t=d.timing||{};
+ if(d.warning==='Logging to pi local fallback, not flash drive')d.warning=null;
  if(typeof updateSharedState==='function')updateSharedState(d);
  const st=document.getElementById('status'); st.textContent=d.status; st.className='pill '+(d.logging?'on':'off');
  if(!logControlBusy)showLogControl(d.logging_requested);
@@ -119,11 +129,11 @@ async function tick(){
  if(t.live_delta_error){deltaEl.textContent=t.live_delta_error; deltaEl.className='value small bad'} else {deltaEl.textContent=t.live_delta_available?deltaFmt(t.live_delta_s):'--'}
  document.getElementById('gps').textContent=(fmt(f.Latitude_deg,5)+', '+fmt(f.Longitude_deg,5));
  document.getElementById('streamHz').textContent=fmt(d.binary_effective_hz,1);
- document.getElementById('streamQueue').textContent=String(d.capture_queue_depth||0);
+ document.getElementById('streamQueue').textContent=fmt((d.capture_queue_age_s||0)*1000,0);
  document.getElementById('streamAge').textContent=fmt(d.live_capture_age_s??d.age_s,2);
- document.getElementById('streamErrors').textContent=`CRC ${d.binary_crc_errors||0} · gaps ${d.binary_time_gaps||0} · full ${d.capture_queue_full_events||0}`;
+ document.getElementById('streamErrors').textContent=`CRC ${d.binary_crc_errors||0} · gaps ${d.binary_time_gaps||0} · reconnects ${d.vn300_disconnects||0}`;
  document.getElementById('streamErrors').className='health-errors'+((d.binary_crc_errors||d.binary_time_gaps||d.capture_queue_full_events)?' bad':'');
- document.getElementById('stream').title=`Queue peak ${d.capture_queue_peak||0} · ${d.binary_packets||0} binary packets · sample age ${fmt(d.live_capture_age_s??d.age_s,2)} s`;
+ document.getElementById('stream').title=`Queue depth ${d.capture_queue_depth||0} · peak delay ${fmt((d.capture_peak_age_s||0)*1000,0)} ms · ${d.binary_packets||0} binary packets`;
  document.getElementById('logHealth').textContent=`${d.log_health||'unknown'} · ${d.log_destination||'No log device'}`;
  document.getElementById('cpuTemp').textContent=Number.isFinite(d.cpu_temp_c)?`${fmt(d.cpu_temp_c,1)} °C`:'--';
  const steering=d.steering||{};
@@ -147,8 +157,8 @@ loadConfig(); loadRunMetadata(); tick();
 const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const routes = {
- track:'Track', sensors:'Sensors', sessions:'Sessions', analysis:'Analysis',
- models:'Models', setup:'Setup', help:'Help'
+ track:'Track', sensors:'Sensors', sessions:'Sessions', timeline:'Timeline', analysis:'Analysis',
+ models:'Models', setup:'Setup'
 };
 let page = location.pathname.split('/')[1] || 'track';
 if(page==='live')page='track';
@@ -158,6 +168,7 @@ document.querySelector(`[data-route="${page}"]`).setAttribute('aria-current','pa
 $('main').setAttribute('aria-label',routes[page]);
 document.title = `${routes[page]} · Sooner Racing Team`;
 let library = {sessions:[],inputs:[]}, commands = {}, lastJobRender = '', savedSelection = new Set(), openedReports = {};
+let sessionCaptureBusy = false, recoveringSession = null;
 try { savedSelection = new Set(JSON.parse(localStorage.getItem('srt-sessions') || '[]')); } catch(e) {}
 const initialSession = new URLSearchParams(location.search).get('session');
 if(initialSession) savedSelection.add(initialSession);
@@ -170,6 +181,7 @@ async function api(url, body, options={}){
   const d=await r.json(); if(!r.ok)throw new Error(d.error||`Request failed (${r.status})`); return d;
  } finally {clearTimeout(timer);}
 }
+const archiveDownloads = SRTDownloads.create({api, panel:$('archivePanel'), heading:$('archiveHeading'), progress:$('archiveProgress'), status:$('archiveStatus'), currentFile:$('archiveFile'), ready:$('archiveReady'), cancel:$('archiveCancel'), startAll:$('downloadAll'), list:$('sessionList')});
 function bytes(n){return n>=1024*1024?`${(n/1024/1024).toFixed(1)} MiB`:n>=1024?`${(n/1024).toFixed(1)} KiB`:`${n} B`;}
 function updateSharedState(d){
  const age=d.live_capture_age_s??d.age_s, fresh=Number.isFinite(age)&&age<2;
@@ -181,6 +193,9 @@ function updateSharedState(d){
  $('globalStorage').className=(d.log_write_error||['error','low disk space'].includes(d.log_health))?'bad':'';
  if(d.web_only){$('connectionState').textContent=fresh?'Bench · simulated data':'Bench · hardware off';$('storageLabel').textContent='System storage';}
  gateEditor.update(d);
+ const busy=!!(d.logging||d.logging_requested||d.recording_busy);
+ if(page==='sessions'&&sessionCaptureBusy&&!busy)loadLibrary().catch(()=>{});
+ sessionCaptureBusy=busy;
  if(page==='sensors')renderSensorChannels(d);
  if(d.warning||d.log_write_error){notice(d.log_write_error||d.warning);}else if($('pageNotice').dataset.kind==='telemetry'){notice('');}
  $('pageNotice').dataset.kind='telemetry';
@@ -188,39 +203,107 @@ function updateSharedState(d){
  ['speed','longG','latG'].forEach(id=>$(id).classList.toggle('stale-value',!fresh));
 }
 function sharedOffline(){ gateEditor.offline(); $('setupStream').disabled=true; $('connectionState').textContent='Panel offline';$('connectionDot').className='status-dot'; telemetryOffline=true;refreshSensorTree(); }
+function sessionDate(session) {
+ const {date_source, sensor_start_time_utc, start_time_local, start_time_pi_clock}=session.metadata;
+ const runName=session.name.match(/^VN300_(\d{4}-\d{2}-\d{2})(?:_(\d{2})-(\d{2})-(\d{2}))?(?:_|$)/i);
+ const runTime=runName?.[2]?runName[1]+'T'+runName.slice(2).join(':')+'Z':runName?.[1];
+ const starts=[date_source==='vn300_utc'?sensor_start_time_utc:null,start_time_local,start_time_pi_clock];
+ const start=starts.find(value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}/.test(value)&&
+  (!runName||value.slice(0,10)===runName[1])&&Number.isFinite(Date.parse(value)))||runTime;
+ if(start&&Number.isFinite(Date.parse(start)))return {day:start.slice(0,10),time:Date.parse(start)};
+ const modified=new Date(session.modified*1000);
+ return Number.isFinite(modified.getTime())?{day:modified.toISOString().slice(0,10),time:modified.getTime()}:{day:'',time:0};
+}
+function sessionFilterOptions(id, label, values) {
+ const select=$(id), selected=select.value, options=new Map();
+ for(const value of values) {
+  if(value&&!options.has(value.toLowerCase()))options.set(value.toLowerCase(),value);
+ }
+ const choices=[...options].sort((a,b)=>a[1].localeCompare(b[1]));
+ select.innerHTML=`<option value="">${label}</option>`+
+  choices.map(([key,value])=>`<option value="${esc(key)}">${esc(value)}</option>`).join('');
+ select.value=options.has(selected)?selected:'';
+}
 function renderSessions(){
- const query=$('sessionSearch').value.toLowerCase(), origin=$('sessionOrigin').value;
- const sessions=library.sessions.filter(s=>(!origin||s.origin===origin)&&JSON.stringify([s.name,s.metadata]).toLowerCase().includes(query));
- $('sessionList').innerHTML=sessions.length?sessions.map(s=>{
-  const m=s.metadata.run_metadata||{}, stopped=s.metadata.clean_stop;
-  return `<article class="session-card"><div class="section-heading"><div><h3>${esc(s.name)}</h3><p class="session-meta">${esc(m.driver||'Unassigned driver')} · ${esc(m.course||m.test_type||'No course metadata')} · ${esc(s.origin)} · ${s.files.length} files · ${bytes(s.files.reduce((n,f)=>n+f.size,0))}</p></div><div class="actions">${s.active?'<span class="job-state">Recording / flushing</span>':`<a class="button secondary" href="/api/sessions/${s.id}/download">Download session</a>`}${s.analyzable&&!s.active?`<a class="button" href="/analysis?session=${s.id}">Analyze →</a>`:''}</div></div>${stopped===false?'<p class="bad">Session was not marked as a clean stop. Inspect recording metadata before comparing.</p>':''}${s.metadata_error?`<p class="bad">${esc(s.metadata_error)}</p>`:''}<details><summary>Metadata &amp; available files</summary><pre class="document-text">${esc(JSON.stringify(s.metadata,null,2))}</pre><div class="file-list">${s.files.map(f=>`<a href="/api/files/${f.id}">${esc(f.name)} · ${bytes(f.size)}</a>`).join('')}</div></details></article>`;
+ const query=$('sessionSearch').value.trim().toLowerCase(), origin=$('sessionOrigin').value;
+ const direction=$('sessionSort').value==='oldest'?1:-1;
+ const rows=library.sessions.map(s=>{
+  const m=s.metadata.run_metadata||{};
+  return {s,date:sessionDate(s),driver:String(m.driver??'').trim(),course:String(m.course??'').trim(),
+   type:String(m.test_type??'').trim()};
+ });
+ sessionFilterOptions('sessionDriver','All drivers',rows.map(row=>row.driver));
+ sessionFilterOptions('sessionCourse','All courses',rows.map(row=>row.course));
+ sessionFilterOptions('sessionType','All test types',rows.map(row=>row.type));
+ const driver=$('sessionDriver').value, course=$('sessionCourse').value, type=$('sessionType').value;
+ const order=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
+ const sessions=rows.filter(row=>
+  (!origin||row.s.origin===origin)&&(!driver||row.driver.toLowerCase()===driver)&&
+  (!course||row.course.toLowerCase()===course)&&(!type||row.type.toLowerCase()===type)&&
+  (!query||JSON.stringify([row.s.name,row.s.metadata,row.date.day]).toLowerCase().includes(query))
+ ).sort((a,b)=>{
+  if(!a.date.day||!b.date.day)return Number(!a.date.day)-Number(!b.date.day);
+  return direction*(order.compare(a.date.day,b.date.day)||a.date.time-b.date.time||order.compare(a.s.name,b.s.name));
+ });
+ $('sessionCount').textContent=`Showing ${sessions.length} of ${rows.length} ${rows.length===1?'session':'sessions'}`;
+ $('sessionList').innerHTML=sessions.length?sessions.map(({s,date,driver,course,type})=>{
+  const ld=s.primary_log;
+  const actions=s.active?'<span class="job-state">Recording / flushing</span>':[
+   ld?`<a class="button" href="/api/files/${ld.id}">Download .ld</a>`:'',
+   s.recovery_available?`<button type="button" data-recover-session="${s.id}" ${recoveringSession?'disabled':''}>Recover .ld</button>`:'',
+   s.files.length?`<button type="button" class="secondary" data-download-session="${s.id}">${ld?'Download ZIP':'Download session'}</button>`:'',
+   s.has_timeline?`<a class="button secondary" href="/timeline?session=${s.id}">View timeline</a>`:'',
+   s.analyzable?`<a class="button secondary" href="/analysis?session=${s.id}">Analyze →</a>`:''
+  ].join('');
+  const status=s.active?'':s.metadata.recovery?'Recovered from an interrupted run. Check the recording for gaps.':s.recovery_available?'Interrupted capture available. Recover it between recordings.':s.metadata.clean_stop===false?'Session was interrupted. Check the recording for gaps.':'';
+  const links=s.files.map(f=>{
+   const label=`${esc(f.name)} · ${bytes(f.size)}`;
+   return s.active?`<span>${label}</span>`:`<a href="/api/files/${f.id}">${label}</a>`;
+  }).join('');
+  const size=ld?`${esc(ld.name)} · ${bytes(ld.size)}`:`${s.files.length} files · ${bytes(s.files.reduce((n,f)=>n+f.size,0))}`;
+  const details=links?`<details><summary>Files (${s.files.length})</summary><div class="file-list">${links}</div></details>`:'';
+  return `<article class="session-card"><div class="section-heading"><div><h3>${esc(s.name)}</h3><p class="session-meta">${date.day?`<time datetime="${date.day}">${date.day}</time> · `:''}${esc(driver||'Unassigned driver')} · ${esc(course||type||'No course metadata')} · ${esc(s.origin)} · ${size}</p></div><div class="actions">${actions}</div></div>${status?`<p class="bad">${status}</p>`:''}${s.metadata_error?`<p class="bad">${esc(s.metadata_error)}</p>`:''}${details}</article>`;
  }).join(''):`<div class="empty">${library.sessions.length?'No sessions match this filter.':'No saved sessions found. Record a run on Track, or import saved logs below.'}</div>`;
 }
 function renderSessionPickers(){
  ['analysis','models'].forEach(prefix=>{
   const sessions=library.sessions.filter(s=>s.analyzable);
-  $(prefix+'Sessions').innerHTML=sessions.length?sessions.map(s=>`<label class="session-option"><input type="checkbox" value="${s.id}" ${savedSelection.has(s.id)?'checked':''} ${s.active?'disabled':''}><span>${esc(s.name)}<small>${esc(s.metadata.run_metadata?.driver||'Unassigned')} · ${esc(s.origin)}${s.active?' · recording':''}</small></span></label>`).join(''):'<div class="empty">No analyzable sessions. Import a *_BINARY.csv or *_VNINS.csv in Sessions, or finish a recording.</div>';
+  $(prefix+'Sessions').innerHTML=sessions.length?sessions.map(s=>`<label class="session-option"><input type="checkbox" value="${s.id}" ${savedSelection.has(s.id)?'checked':''} ${s.active?'disabled':''}><span>${esc(s.name)}<small>${esc(s.metadata.run_metadata?.driver||'Unassigned')} · ${esc(s.origin)}${s.active?' · recording':''}</small></span></label>`).join(''):'<div class="empty">No analyzable sessions. Import an LD or legacy VN300 CSV in Sessions, or finish a recording.</div>';
   $(prefix+'Sessions').querySelectorAll('input').forEach(input=>input.onchange=()=>{if(input.checked)savedSelection.add(input.value);else savedSelection.delete(input.value);rememberSelection();});
  });
 }
 async function loadLibrary(){ library=await api('/api/sessions'); renderSessions(); renderSessionPickers(); }
-$('sessionSearch').oninput=renderSessions; $('sessionOrigin').onchange=renderSessions;
+$('sessionSearch').oninput=renderSessions;
+['sessionSort','sessionDriver','sessionCourse','sessionType','sessionOrigin'].forEach(id=>$(id).onchange=renderSessions);
 $('refreshSessions').onclick=async()=>{try{await loadLibrary();}catch(e){notice(e.message);}};
+$('sessionList').addEventListener('click',async event=>{
+ const button=event.target.closest('[data-recover-session]');
+ if(!button||recoveringSession)return;
+ recoveringSession=button.dataset.recoverSession;
+ $('sessionRecoveryStatus').textContent='Rebuilding .ld…';
+ renderSessions();
+ try{
+  const saved=await api(`/api/sessions/${recoveringSession}/recover`,{},{timeout:300000});
+  $('sessionRecoveryStatus').textContent=`Recovered ${saved.name}.`;
+  await loadLibrary();
+ }catch(e){$('sessionRecoveryStatus').textContent=e.name==='AbortError'?'Recovery is taking longer than expected. Refresh the library to check for the file.':e.message;}
+ finally{recoveringSession=null;renderSessions();}
+});
 $('importButton').onclick=async()=>{
  const files=[...$('importFiles').files], btn=$('importButton'); if(!files.length){$('importStatus').textContent='Choose saved files first.';return;}
  btn.disabled=true;
  try{for(const file of files){$('importStatus').textContent=`Importing ${file.name}…`;await api('/api/import?name='+encodeURIComponent(file.name),undefined,{method:'POST',body:file,timeout:120000});}
-  $('importStatus').textContent='Imported. Sessions and model inputs are ready.'; $('importFiles').value=''; await loadLibrary();
+  $('importStatus').textContent='Files imported.'; $('importFiles').value=''; await loadLibrary();
  }catch(e){$('importStatus').textContent=e.message;}finally{btn.disabled=false;}
 };
 const toolDescriptions={
- laps:'Produces lap/run CSVs, sector splits, overlays, quality reports, driver/session comparisons, and measured-envelope lap predictions. Saved timing gates are discovered automatically; override them below. Without gates, the report compares whole sessions.',
- gg:'Produces G-G plots and measured driver envelopes after speed, GPS uncertainty, and acceleration filters. Use gg_envelope_by_driver.csv as the theoretical tire-model input. CSVs must contain Speed_mph, Longitudinal_G, Lateral_G, and PosUncertainty_m.',
- 'tire-model':'Requires a fitted LC0 MF6.1 TIR file and a saved driver-envelope CSV from G-G analysis. This first-order envelope omits power, load transfer, temperature, and pavement correlation beyond the grip multiplier.',
- 'minimum-lap':'Requires a TIR file and a reference telemetry CSV, with its zero-based starting row, sample count, and duration. The original CSV must contain Speed_mps, Longitudinal_G, Lateral_G, GPS coordinates, and Common_AngularRate_Z_rps or Imu_AngularRate_Z_rps. The model computes a same-line quasi-steady-state lower bound. It is not an optimized racing line or transient simulation.',
- 'tire-comparison':'Requires LC0 and R20 fitted TIR files. Compares matched pressure, camber, load, and grip, including a load sweep.'
+ laps:'Uses saved timing gates when available. Without gates, compares whole sessions.',
+ gg:'CSVs need speed (mph), longitudinal and lateral G, and position uncertainty.',
+ 'tire-model':'Uses a measured G-G envelope. Assumes fixed loads, temperature, and grip.',
+ 'minimum-lap':'Uses the recorded line to estimate a quasi-steady-state lower bound. Reference CSVs need GPS, speed (m/s), longitudinal and lateral G, and yaw rate.',
+ 'tire-comparison':'Compares both fits at matched pressure, camber, load, and grip.'
 };
-function fieldLabel(name){const labels={laps:'Lap & sector analysis',gg:'G-G plots', 'tire-model':'Theoretical tire envelope','minimum-lap':'Minimum-lap model','tire-comparison':'Tire comparison',normal_load_n:'Normal load per tire (N)',pressure_kpa:'Pressure (kPa)',camber_deg:'Camber (deg)',reference_start_row:'Reference start row (zero-based)',reference_samples:'Reference sample count',reference_duration_s:'Reference duration (s)',tir:'LC0 tire fit (.TIR)',lc0_tir:'LC0 tire fit (.TIR)',r20_tir:'R20 tire fit (.TIR)',driver_envelope:'Measured driver envelope CSV',reference_csv:'Reference telemetry CSV',auto_sectors:'Sector count',min_lap_seconds:'Minimum lap / gate gap (s)',ellipse_exponent:'Ellipse exponent',driver_order:'Driver names in sorted session order',can_bitrate:'CAN bitrate (bit/s)',arduino_reference_voltage:'Arduino reference voltage (V)',steering_baud:'Arduino baud (bit/s)',baud:'VN300 baud (bit/s)',port:'VN300 serial device',steering_port:'Arduino serial device',mass_flow_enable:'Enable Pi I²C mass flow',mass_flow_i2c_bus:'Mass flow I²C bus',mass_flow_sample_hz:'Mass flow sample rate (Hz)'};return labels[name]||name.replaceAll('_',' ').replace(/\b\w/g,c=>c.toUpperCase());}
+function fieldLabel(name){const labels={laps:'Lap & sector analysis',gg:'G-G plots', 'tire-model':'Theoretical tire envelope','minimum-lap':'Minimum-lap model','tire-comparison':'Tire comparison',normal_load_n:'Normal load per tire (N)',pressure_kpa:'Pressure (kPa)',camber_deg:'Camber (deg)',reference_start_row:'Reference start row (zero-based)',reference_samples:'Reference sample count',reference_duration_s:'Reference duration (s)',tir:'LC0 tire fit (.TIR)',lc0_tir:'LC0 tire fit (.TIR)',r20_tir:'R20 tire fit (.TIR)',driver_envelope:'Measured driver envelope CSV',reference_csv:'Reference telemetry CSV',auto_sectors:'Sector count',min_lap_seconds:'Minimum lap / gate gap (s)',ellipse_exponent:'Ellipse exponent',driver_order:'Driver names in sorted session order',can_bitrate:'CAN bitrate (bit/s)',can_auto_log_enable:'Enable automatic RPM logging',can_auto_log_rpm:'Automatic logging threshold (RPM)',can_auto_log_stop_delay:'Automatic logging stop delay (s)',arduino_reference_voltage:'Arduino reference voltage (V)',steering_baud:'Arduino baud (bit/s)',baud:'VN300 baud (bit/s)',port:'VN300 serial device',steering_port:'Arduino serial device',mass_flow_enable:'Enable Pi I²C mass flow',mass_flow_i2c_bus:'Mass flow I²C bus',mass_flow_sample_hz:'Mass flow sample rate (Hz)'};return labels[name]||name.replaceAll('_',' ').replace(/\b\w/g,c=>c.toUpperCase());}
 function inputFor(field,prefix,value){
  const id=prefix+'_'+field.name, common=`id="${id}" name="${field.name}" ${field.required?'required':''}`;
  if(field.type==='bool')return `<input type="checkbox" ${common} ${value?'checked':''}>`;
@@ -237,14 +320,18 @@ function inputFor(field,prefix,value){
  }
  return `<input ${common} type="${field.type==='number'&&!field.multiple?'number':'text'}" ${field.type==='number'&&!field.multiple?`step="${field.integer?'1':'any'}"`:''} value="${esc(value??'')}" ${field.multiple?'placeholder="Comma-separated values"':''}>`;
 }
-function fieldHTML(field,prefix,value){return `<label ${field.type==='bool'?'class="check-field"':''}>${esc(fieldLabel(field.name))}${field.required?'<span class="required">Required</span>':''}${inputFor(field,prefix,value)}${field.help?`<span class="field-help" title="${esc(field.help)}">${esc(field.help)}</span>`:''}</label>`;}
+function fieldHTML(field,prefix,value){
+ const input=inputFor(field,prefix,value);
+ const control=field.type==='bool'?`<span class="checkbox-control">${input}</span>`:input;
+ return `<label${field.help?` title="${esc(field.help)}"`:''}><span>${esc(fieldLabel(field.name))}${field.required?' <span class="required">(required)</span>':''}</span>${control}</label>`;
+}
 function renderTool(prefix){
  const command=$(prefix+'Command').value, spec=commands[command]; if(!spec)return;
- $(prefix+'Intro').innerHTML=`<details><summary>Inputs &amp; model assumptions</summary>${esc(toolDescriptions[command])}</details>${spec.missing_dependencies.length?`<p class="notice">Unavailable optional dependencies: ${esc(spec.missing_dependencies.join(', '))}. Install numerical model dependencies on this host before running.</p>`:''}`;
+ $(prefix+'Intro').innerHTML=`<details class="tool-notes"><summary>Input requirements &amp; assumptions</summary><p>${esc(toolDescriptions[command])}</p></details>${spec.missing_dependencies.length?`<p class="notice">Missing dependencies: ${esc(spec.missing_dependencies.join(', '))}.</p>`:''}`;
  const primaryNames=['auto_sectors','driver_order','metadata','driver_map','speed_min_mph','speed_max_mph','gps_uncertainty_max_m','normal_load_n','pressure_kpa','camber_deg','ellipse_exponent','grip_scales','grip_scale','track_grip_scale'];
  const primary=spec.fields.filter(f=>f.required||primaryNames.includes(f.name)), advanced=spec.fields.filter(f=>!primary.includes(f));
  const html=fields=>fields.map(f=>fieldHTML(f,prefix,Array.isArray(f.default)?f.default.join(', '):f.default)).join('');
- $(prefix+'Parameters').innerHTML=`<div class="form parameter-form">${html(primary)}</div>${advanced.length?`<details><summary>Timing overrides &amp; advanced parameters (${advanced.length})</summary><div class="form parameter-form">${html(advanced)}</div></details>`:''}`;
+ $(prefix+'Parameters').innerHTML=`<div class="form parameter-form">${html(primary)}</div>${advanced.length?`<details><summary>Advanced parameters</summary><div class="form parameter-form">${html(advanced)}</div></details>`:''}`;
  $(prefix==='models'?'runModel':'runAnalysis').disabled=!!spec.missing_dependencies.length;
 }
 function readFields(container,fields,prefix){const params={}; for(const field of fields){const el=$(prefix+'_'+field.name);if(!el)continue;
@@ -276,43 +363,105 @@ async function loadJobs(){
  const open=new Set([...document.querySelectorAll('.job-card .worker-details[open]')].map(el=>el.closest('.job-card').dataset.job));
  for(const prefix of ['analysis','models']){
   const jobs=d.jobs.filter(j=>prefix==='analysis'?['laps','gg'].includes(j.command):!['laps','gg'].includes(j.command));
-  $(prefix+'Jobs').innerHTML=jobs.length?jobs.map(jobHTML).join(''):'<div class="empty">No saved results yet. Choose inputs and queue a job above. Reports and CSV exports will appear here.</div>';
+  $(prefix+'Jobs').innerHTML=jobs.length?jobs.map(jobHTML).join(''):'<div class="empty">No jobs yet.</div>';
  }
  document.querySelectorAll('.job-card .worker-details').forEach(el=>el.open=open.has(el.closest('.job-card').dataset.job));
  document.querySelectorAll('.cancel-job').forEach(btn=>btn.onclick=async()=>{btn.disabled=true;try{await api(`/api/jobs/${btn.dataset.job}/cancel`,{});await loadJobs();}catch(e){notice(e.message);btn.disabled=false;}});
  document.querySelectorAll('.view-result').forEach(btn=>btn.onclick=()=>{openedReports[btn.dataset.job]=btn.dataset.url;lastJobRender='';loadJobs().catch(e=>notice(e.message));});
 }
 function renderDeviceSettings(data){
- const primary=['port','baud','parse_mode','steering_port','steering_baud','arduino_format','steering_calibration','airspeed_calibration','mass_flow_enable','mass_flow_i2c_bus','mass_flow_sample_hz'];
- for(const [id,predicate] of [['deviceFields',f=>primary.includes(f.name)],['canFields',f=>f.name.startsWith('can_')],['advancedDeviceFields',f=>!primary.includes(f.name)&&!f.name.startsWith('can_')]]){
-  $(id).innerHTML=data.fields.filter(predicate).map(f=>fieldHTML(f,'settings',data.saved[f.name]??f.default)).join('');
+ const primary=['port','baud','steering_port','steering_baud','parse_mode','arduino_format','steering_calibration','airspeed_calibration','mass_flow_enable','mass_flow_i2c_bus','mass_flow_sample_hz'];
+ const fieldsByName=new Map(data.fields.map(field=>[field.name,field]));
+ const groups={
+  deviceFields:primary.map(name=>fieldsByName.get(name)).filter(Boolean),
+  canFields:data.fields.filter(field=>field.name.startsWith('can_')),
+  advancedDeviceFields:data.fields.filter(field=>!primary.includes(field.name)&&!field.name.startsWith('can_'))
+ };
+ for(const [id,fields] of Object.entries(groups)){
+  $(id).innerHTML=fields.map(f=>fieldHTML(f,'settings',data.saved[f.name]??f.default)).join('');
  }
- $('effectiveSettings').innerHTML=`Settings: <b>${esc(data.settings_file)}</b><br>Imports &amp; results: <b>${esc(data.runtime_directory)}</b><details><summary>Active service configuration (may differ from saved settings)</summary><pre class="document-text">${esc(JSON.stringify(data.effective,null,2))}</pre></details>`;
- $('settingsForm').onsubmit=async event=>{event.preventDefault();const button=$('settingsForm').querySelector('button');button.disabled=true;try{
+ $('settingsFilePath').textContent=data.settings_file;
+ $('settingsDataPath').textContent=data.runtime_directory;
+ $('settingsEffectiveValues').textContent=JSON.stringify(data.effective,null,2);
+ $('effectiveSettings').hidden=false;
+ $('settingsForm').onsubmit=async event=>{event.preventDefault();const button=$('settingsForm').querySelector('[type="submit"]');button.disabled=true;try{
   const params=readFields('',data.fields,'settings');for(const f of data.fields){if(!$('settings_'+f.name).value.trim()&&f.type!=='bool')params[f.name]=null;}
   const response=await api('/api/settings',params);$('deviceSettingsStatus').textContent=response.message;
  }catch(e){$('deviceSettingsStatus').textContent=e.message;}finally{button.disabled=false;}};
 }
-$('airForm').onsubmit=async event=>{event.preventDefault();try{const d=await api('/api/airspeed_calibration',JSON.parse($('airCalibration').value));$('airStatus').textContent=d.message+' '+d.path;}catch(e){$('airStatus').textContent=e.message;}};
-$('airExample').onclick=async()=>{try{$('airCalibration').value=JSON.stringify(await api('/examples/airspeed_calibration.example.json'),null,2);$('airStatus').textContent='Typical-curve example loaded. Review and save to apply.';}catch(e){$('airStatus').textContent=e.message;}};
-let documents=[];
-function renderDocuments(){
- const query=$('helpSearch').value.toLowerCase();
- $('helpDocuments').innerHTML=documents.filter(d=>d.path.toLowerCase().includes(query)).map(d=>`<article class="document-card"><small>${d.historical?'HISTORICAL ARCHIVE':'CURRENT SETUP'}</small>${d.type==='.md'?`<button data-document="${d.id}">${esc(d.name)}</button>`:`<a href="/api/history?id=${d.id}" target="_blank" rel="noopener">${esc(d.name)}</a>`}<small>${esc(d.path)}</small></article>`).join('')||'<div class="empty">No matching documents.</div>';
- document.querySelectorAll('[data-document]').forEach(btn=>btn.onclick=async()=>{try{const d=await api('/api/history?id='+btn.dataset.document);$('documentTitle').textContent=d.name;$('documentText').textContent=d.text;$('documentPanel').hidden=false;$('documentPanel').scrollIntoView({behavior:'smooth',block:'start'});}catch(e){notice(e.message);}});
+// CAN address and display-unit editor. Drafts survive channel filtering.
+let canMapping=null,canMappingSaving=false;
+const canMappingDrafts=new Map();
+function normalizedCanAddress(value){
+ const text=String(value).trim();return /^(?:0x)?[0-9a-f]{1,8}$/i.test(text)?'0x'+parseInt(text,16).toString(16).toUpperCase():text;
 }
-$('helpSearch').oninput=renderDocuments;
+function canMappingChanges(){
+ return (canMapping?.rows||[]).flatMap(row=>{
+  const draft=canMappingDrafts.get(row.row_id);if(!draft)return [];
+  return normalizedCanAddress(draft.can_id)!==normalizedCanAddress(row.can_id)||draft.display_unit!==row.display_unit?[{row_id:row.row_id,can_id:draft.can_id,display_unit:draft.display_unit}]:[];
+ });
+}
+function updateCanMappingCount(visible){
+ const total=canMapping?.rows.length||0,changed=canMappingChanges().length;
+ $('canMappingCount').textContent=`${visible??$('canMappingRows').children.length} of ${total} channels${changed?' · '+changed+' edited':''}`;
+ $('saveCanMapping').disabled=canMappingSaving||!canMapping?.editable||changed===0;
+}
+function renderCanMapping(){
+ const query=$('canMappingSearch').value.trim().toLowerCase(),rows=canMapping?.rows||[];
+ const visible=rows.filter(row=>[row.channel,row.name,row.can_id,row.unit,canMappingDrafts.get(row.row_id)?.can_id].join(' ').toLowerCase().includes(query));
+ $('canMappingRows').innerHTML=visible.map(row=>{
+  const draft=canMappingDrafts.get(row.row_id)||row,disabled=!canMapping.editable||canMappingSaving;
+  return `<tr data-row="${row.row_id}"><td><b>${esc(row.name)}</b><small>${esc(row.channel)}</small></td><td><input name="can_id" aria-label="CAN address for ${esc(row.channel)}" title="${row.extended?'Extended · 29-bit':'Standard · 11-bit'}" value="${esc(draft.can_id)}" pattern="(?:0[xX])?[0-9a-fA-F]{1,8}" maxlength="10" required spellcheck="false" ${disabled?'disabled':''}></td><td>${row.start_bit} start bit · ${row.length_bits} bits<small>${row.signed?'Signed':'Unsigned'} · ${esc(row.byte_order)}-endian</small></td><td>${esc(row.unit)||'Unitless'}</td><td><select name="display_unit" aria-label="Display unit for ${esc(row.channel)}" ${disabled||row.unit_options.length<2?'disabled':''}>${row.unit_options.map(unit=>`<option value="${esc(unit)}" ${unit===draft.display_unit?'selected':''}>${esc(unit)||'Unitless'}</option>`).join('')}</select></td></tr>`;
+ }).join('');
+ $('canMappingEmpty').hidden=visible.length>0;
+ $('downloadCanMap').title=canMapping?.path||'';
+ $('downloadCanMap').hidden=!rows.length;
+ $('reloadCanMapping').disabled=canMappingSaving;
+ updateCanMappingCount(visible.length);
+}
+async function loadCanMapping(){
+ $('reloadCanMapping').disabled=true;
+ try{canMapping=await api('/api/can_mapping');canMappingDrafts.clear();renderCanMapping();$('canMappingStatus').textContent=canMapping.reason||'';}
+ catch(e){$('canMappingStatus').textContent=e.message;}
+ finally{$('reloadCanMapping').disabled=false;}
+}
+$('canMappingSearch').oninput=()=>renderCanMapping();
+$('reloadCanMapping').onclick=()=>loadCanMapping();
+$('canMappingRows').oninput=event=>{
+ const tr=event.target.closest('tr[data-row]');if(!tr)return;
+ const row=Number(tr.dataset.row);
+ canMappingDrafts.set(row,{can_id:tr.querySelector('[name=can_id]').value,display_unit:tr.querySelector('[name=display_unit]').value});
+ $('canMappingStatus').textContent='Unsaved changes.';updateCanMappingCount();
+};
+$('canMappingRows').onchange=$('canMappingRows').oninput;
+$('canMappingForm').onsubmit=async event=>{
+ event.preventDefault();if(canMappingSaving||!canMapping?.editable)return;
+ const changes=canMappingChanges();if(!changes.length)return;
+ canMappingSaving=true;renderCanMapping();$('canMappingStatus').textContent='Saving mappings and units…';
+ try{canMapping=await api('/api/can_mapping',{revision:canMapping.revision,changes});canMappingDrafts.clear();$('canMappingStatus').textContent=canMapping.message;}
+ catch(e){$('canMappingStatus').textContent=e.message;}
+ finally{canMappingSaving=false;renderCanMapping();}
+};
+$('airForm').onsubmit=async event=>{event.preventDefault();try{const d=await api('/api/airspeed_calibration',JSON.parse($('airCalibration').value));$('airStatus').textContent=d.message;}catch(e){$('airStatus').textContent=e.message;}};
+$('airExample').onclick=async()=>{try{$('airCalibration').value=JSON.stringify(await api('/examples/airspeed_calibration.example.json'),null,2);$('airStatus').textContent='Example loaded. Save to apply.';}catch(e){$('airStatus').textContent=e.message;}};
 async function initializePage(){
  try{
-  if(['sessions','analysis','models','setup'].includes(page))await loadLibrary();
+  if(['sessions','timeline','analysis','models','setup'].includes(page))await loadLibrary();
+  if(page==='sessions'){
+   const request=new URLSearchParams(location.search), sid=request.get('download_session');
+   if(sid)await archiveDownloads.start({session:sid});
+   else if(request.get('download_all')==='1')await archiveDownloads.start({all:true});
+   else await archiveDownloads.restore();
+  }
+  if(page==='timeline')await SRTTimeline.mount({api, sessions:library.sessions, initialSession});
   if(['analysis','models'].includes(page)){commands=(await api('/api/analysis')).commands;renderTool('analysis');renderTool('models');await loadJobs();}
   if(page==='setup'){
    renderDeviceSettings(await api('/api/settings'));
-   const air=await api('/api/airspeed_calibration');$('airCalibration').value=air.calibration?JSON.stringify(air.calibration,null,2):'';$('airCalibration').placeholder='Load the typical-curve example, or enter your own sensor calibration.';
-   $('canLibrary').innerHTML=library.inputs.filter(f=>f.name.toLowerCase().endsWith('.dbc')||(f.columns||[]).includes('can_id')).map(f=>`<p class="inline-file">${esc(f.name)} <button type="button" class="secondary use-can-file" data-id="${f.id}" data-kind="${f.name.toLowerCase().endsWith('.dbc')?'can_dbc':'can_signal_map'}">Use for CAN</button></p>`).join('')||'<p>No saved CAN input files. Import a DBC or CSV map in Sessions.</p>';
+   await loadCanMapping();
+   const air=await api('/api/airspeed_calibration');$('airCalibration').value=air.calibration?JSON.stringify(air.calibration,null,2):'';
+   $('canLibrary').innerHTML=library.inputs.filter(f=>f.name.toLowerCase().endsWith('.dbc')||(f.columns||[]).includes('can_id')).map(f=>`<p class="inline-file">${esc(f.name)} <button type="button" class="secondary use-can-file" data-id="${f.id}" data-kind="${f.name.toLowerCase().endsWith('.dbc')?'can_dbc':'can_signal_map'}">Use for CAN</button></p>`).join('');
    document.querySelectorAll('.use-can-file').forEach(btn=>btn.onclick=async()=>{try{const d=await api('/api/input_path?id='+btn.dataset.id);$('settings_'+btn.dataset.kind).value=d.path;$('deviceSettingsStatus').textContent='Input selected. Save device settings to keep it.';}catch(e){notice(e.message);}});
   }
-  if(page==='help'){documents=(await api('/api/history')).documents;renderDocuments();}
  }catch(e){notice(e.message);}
 }
 async function pollJobs(){if(['analysis','models'].includes(page)){try{await loadJobs();}catch(e){notice(e.message);}setTimeout(pollJobs,2000);}}
@@ -344,7 +493,7 @@ $('sensorTree').onsubmit=async event=>{
  if(!Number.isFinite(multiplier)||!Number.isFinite(divider)||divider===0){$('canScalingStatus').textContent='Use finite values; divider cannot be zero.';return;}
  canScalingBusy=true;form.querySelector('button').disabled=true;
  try{const response=await api('/api/can_scaling',{key,multiplier,divider});canScalingDrafts.delete(key);
-  const row=canSnapshot?.signals.find(row=>row.key===key);if(row){row.scaling=response.scaling;row.display_value=row.value*multiplier/divider;}
+  const row=canSnapshot?.signals.find(row=>row.key===key);if(row)Object.assign(row,response.signal||{scaling:response.scaling,display_value:row.value*multiplier/divider});
   $('canScalingStatus').textContent='Display scaling saved.';
  }catch(e){$('canScalingStatus').textContent=e.message;}finally{canScalingBusy=false;form.querySelector('button').disabled=false;refreshSensorTree();}
 };

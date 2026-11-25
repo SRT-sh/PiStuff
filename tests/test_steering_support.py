@@ -1,5 +1,4 @@
 """Steering serial framing, recording boundaries, and failure isolation."""
-import csv
 import json
 import tempfile
 import time
@@ -10,7 +9,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from test_vn300_button_logger import logger
+from test_vn300_button_logger import logger, ld_data, make_ld_capture, observed
 import logger as steering
 
 
@@ -40,18 +39,19 @@ class SteeringTests(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     steering.SteeringCalibration.from_file(path)
 
-    def test_calibrated_csv_keeps_raw_and_marks_extrapolation(self):
+    def test_calibrated_ld_keeps_raw_and_marks_extrapolation(self):
         reader = steering.SteeringReader("/dev/test", calibration=steering.SteeringCalibration(20, 315, 688, -157.5, 157.5))
         with tempfile.TemporaryDirectory() as directory:
-            reader.begin_recording(directory, "RUN001", 0)
-            for raw in (20, 315, 688, 690):
-                reader.accept_line(str(raw).encode())
+            capture = make_ld_capture(directory)
+            reader.begin_recording(capture, 0)
+            for i, raw in enumerate((20, 315, 688, 690)):
+                reader.accept_line(str(raw).encode(), i / 100)
             state = reader.end_recording()
-            with (Path(directory) / "RUN001_STEERING.csv").open() as stream:
-                rows = list(csv.DictReader(stream))
-            self.assertEqual([int(r["Steering_Raw"]) for r in rows], [20, 315, 688, 690])
-            self.assertEqual([float(r["Steering_Angle_deg"]) for r in rows[:3]], [-157.5, 0, 157.5])
-            self.assertEqual([r["Steering_Outside_Calibration"] for r in rows], ["False", "False", "False", "True"])
+            capture.finish()
+            data = ld_data(capture.path)
+            self.assertEqual(data["Steering_Raw"][1], [20, 315, 688, 690])
+            self.assertEqual(data["Steering_Angle_deg"][1][:3], [-157.5, 0, 157.5])
+            self.assertEqual(data["Steering_Outside_Calibration"][1], [0, 0, 0, 1])
             self.assertTrue(state["calibrated"])
             self.assertEqual(state["calibration"]["raw_center"], 315)
             self.assertTrue(state["outside_calibration"])
@@ -89,15 +89,15 @@ class SteeringTests(unittest.TestCase):
                     self.assertEqual(invalid.exception.code, 400)
                     self.assertEqual(steering.SteeringCalibration.from_file(path).raw_center, 315)
 
-                    reader.begin_recording(directory, "RUN001", 0)
+                    capture = make_ld_capture(directory)
+                    reader.begin_recording(capture, 0)
                     with self.assertRaises(urllib.error.HTTPError) as active:
                         post({**profile, "raw_center": 320})
                     self.assertEqual(active.exception.code, 409)
-                    reader.accept_line(b"320")
+                    reader.accept_line(b"320", 0)
                     reader.end_recording()
-                    with (Path(directory) / "RUN001_STEERING.csv").open() as stream:
-                        rows = list(csv.DictReader(stream))
-                    self.assertAlmostEqual(float(rows[0]["Steering_Angle_deg"]),
+                    capture.finish()
+                    self.assertAlmostEqual(ld_data(capture.path)["Steering_Angle_deg"][1][0],
                                            profile["right_angle_deg"] * 5 / (688 - 315), places=5)
                     self.assertEqual(steering.SteeringCalibration.from_file(path).raw_center, 315)
                 finally:
@@ -120,30 +120,28 @@ class SteeringTests(unittest.TestCase):
         reader = steering.SteeringReader("/dev/test")
         with tempfile.TemporaryDirectory() as directory:
             reader.accept_line(b"290", 9.0)
-            reader.begin_recording(directory, "RUN001", 10.0)
+            first = make_ld_capture(directory)
+            reader.begin_recording(first, 10.0)
             reader.accept_line(b"291", 9.9)  # received before start, queued on lock
-            reader.accept_line(b"292", 10.125)
+            reader.accept_line(b"292", 10.12)
             state = reader.end_recording()
             reader.accept_line(b"293", 11.0)
-            reader.begin_recording(directory, "RUN002", 12.0)
+            second = make_ld_capture(directory, "RUN002")
+            reader.begin_recording(second, 12.0)
             reader.accept_line(b"294", 12.5)
             reader.end_recording()
-            for name, expected, elapsed in (("RUN001", "292", "0.125000"), ("RUN002", "294", "0.500000")):
-                with (Path(directory) / f"{name}_STEERING.csv").open() as stream:
-                    rows = list(csv.DictReader(stream))
-                self.assertEqual(len(rows), 1)
-                self.assertEqual(rows[0]["Steering_Raw"], expected)
-                self.assertEqual(rows[0]["Pi_Logger_Elapsed_Time_s"], elapsed)
-                self.assertNotIn("Steering_Angle_deg", rows[0])
+            for capture, expected, elapsed in ((first, 292, 0.12), (second, 294, 0.5)):
+                capture.finish()
+                self.assertEqual(observed(capture.path, "Steering_Raw"), [(elapsed, expected)])
+                self.assertNotIn("Steering_Angle_deg", ld_data(capture.path))
             self.assertEqual(state["recorded_samples"], 1)
             self.assertFalse(state["recording"])
 
     def test_write_error_keeps_live_serial_readings_available(self):
         reader = steering.SteeringReader("/dev/test")
         with tempfile.TemporaryDirectory() as directory:
-            reader.begin_recording(directory, "RUN001", 0.0)
-            reader.writer = mock.Mock()
-            reader.writer.writerow.side_effect = OSError("disk full")
+            reader.begin_recording(mock.Mock(), 0.0)
+            reader.writer.append.side_effect = OSError("disk full")
             reader.accept_line(b"123")
             reader.accept_line(b"124")
             state = reader.snapshot()
@@ -183,18 +181,24 @@ class SteeringTests(unittest.TestCase):
                 self.assertIsNone(logger.find_serial_port(None, str(stable)))
                 self.assertIsNone(logger.find_serial_port(str(device), str(stable)))
 
-    def test_session_closes_steering_recording_when_vn300_fails(self):
-        # Exercise the actual run cleanup, including a serial failure before capture.
+    def test_session_retains_steering_when_vn300_is_missing(self):
         reader = steering.SteeringReader("/dev/test")
         logger.stop_requested.clear()
+        logger.active_session_stop.clear()
+        self.addCleanup(logger.active_session_stop.clear)
+
+        def unplugged(*args, **kwargs):
+            reader.accept_line(b'315')
+            logger.active_session_stop.set()
+            raise OSError('VN300 missing')
+
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
-            with mock.patch.object(logger.serial, "Serial", side_effect=OSError("VN300 missing")):
-                with self.assertRaises(OSError):
-                    logger.run_session("/dev/test-vn300", 921600, path, path, steering=reader)
+            with mock.patch.object(logger.serial, 'Serial', side_effect=unplugged):
+                logger.run_session('/dev/test-vn300', 921600, path, path, steering=reader)
             self.assertFalse(reader.snapshot()["recording"])
-            self.assertIsNone(reader.file)
-            self.assertEqual(len(list(path.glob("*_STEERING.csv"))), 1)
+            self.assertIsNone(reader.writer)
+            self.assertEqual(len(observed(next(path.glob('*.ld')), 'Steering_Raw')), 1)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 """SFM3505 Pi I2C, capture, and HTTP integration without sensor hardware."""
-import csv
+import math
 import json
 import os
 import sys
@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from test_vn300_button_logger import logger
+from test_vn300_button_logger import logger, ld_data, make_ld_capture, observed
 import app
 import mass_flow
 
@@ -74,39 +74,38 @@ class MassFlowTests(unittest.TestCase):
         reader.accept_packet(ZERO_PACKET)
         self.assertEqual(reader.snapshot()['i2c_error'], '')
 
-    def test_csv_run_boundaries_fault_rows_and_counts(self):
+    def test_ld_run_boundaries_fault_gaps_and_counts(self):
         reader = mass_flow.MassFlowReader()
         reader.accept_packet(packet(2, 3), 9)
         with tempfile.TemporaryDirectory() as directory:
-            reader.begin_recording(directory, 'RUN001', 10)
+            capture = make_ld_capture(directory)
+            reader.begin_recording(capture, 10)
             reader.accept_packet(ZERO_PACKET, 9.5)  # queued before the run
             reader.accept_packet(packet(-150, 300), 10.5)
             reader.report_status('crc_error', 'bad CRC', 11)
             reader.accept_packet(packet(300.1, -150.1), 11.5)
             state = reader.end_recording()
             reader.accept_packet(ZERO_PACKET, 12)
-            with (Path(directory) / 'RUN001_MASS_FLOW.csv').open() as source:
-                rows = list(csv.DictReader(source))
-            self.assertEqual(len(rows), 3)
-            self.assertEqual(list(rows[0]), ['Pi_Logger_Elapsed_Time_s', 'System_Time_ISO', *mass_flow.FLOW_COLUMNS])
-            self.assertEqual(float(rows[0]['Pi_Logger_Elapsed_Time_s']), 0.5)
-            self.assertEqual(float(rows[0]['Mass_Flow_Air_slm']), -150)
-            self.assertEqual(float(rows[0]['Mass_Flow_O2_slm']), 300)
-            self.assertEqual(rows[1]['Mass_Flow_Status'], 'crc_error')
-            self.assertTrue(all(rows[1][field] == '' for field in mass_flow.FLOW_COLUMNS[1:5]))
-            self.assertEqual(rows[2]['Mass_Flow_Range'], 'outside_range')
+            capture.finish()
+            data = ld_data(capture.path)
+            self.assertEqual(observed(capture.path, 'Mass_Flow_Status'), [(0.5, 0), (1.0, 2), (1.5, 0)])
+            self.assertEqual(data['Mass_Flow_Air_slm'][1][25], -150)
+            self.assertEqual(data['Mass_Flow_O2_slm'][1][25], 300)
+            self.assertTrue(math.isnan(data['Mass_Flow_Air_slm'][1][50]))
+            self.assertEqual(data['Mass_Flow_Outside_Range'][1][75], 1)
             self.assertEqual(state['recorded_samples'], 2)
-            reader.begin_recording(directory, 'RUN002', 13)
+            second = make_ld_capture(directory, 'RUN002')
+            reader.begin_recording(second, 13)
             self.assertEqual(reader.snapshot()['recorded_samples'], 0)
             reader.accept_packet(packet(7, 8), 13.5)
             self.assertEqual(reader.end_recording()['recorded_samples'], 1)
+            second.finish()
 
     def test_disk_errors_do_not_stop_live_sensor_updates(self):
         reader = mass_flow.MassFlowReader()
         with tempfile.TemporaryDirectory() as directory:
-            reader.begin_recording(directory, 'RUN001', 0)
-            reader.writer = mock.Mock()
-            reader.writer.writerow.side_effect = OSError('disk full')
+            reader.begin_recording(mock.Mock(), 0)
+            reader.writer.append.side_effect = OSError('disk full')
             reader.accept_packet(ZERO_PACKET)
             state = reader.snapshot()
             self.assertFalse(state['recording'])
@@ -114,12 +113,9 @@ class MassFlowTests(unittest.TestCase):
             self.assertEqual(state['recorded_samples'], 0)
             reader.accept_packet(packet(3, 4))
             self.assertEqual(reader.snapshot()['air_slm'], 3)
-            reader.begin_recording(directory, 'RUN002', 0)
+            reader.begin_recording(make_ld_capture(directory, 'RUN002'), 0)
             self.assertEqual(reader.snapshot()['write_error'], '')
             reader.close()
-        with mock.patch.object(Path, 'open', side_effect=OSError('permission denied')):
-            reader.begin_recording('/tmp', 'RUN003', 0)
-        self.assertIn('permission denied', reader.snapshot()['write_error'])
 
     def test_raw_i2c_commands_warmup_and_recovery(self):
         reader = mass_flow.MassFlowReader()
@@ -172,11 +168,11 @@ class MassFlowTests(unittest.TestCase):
         module = types.SimpleNamespace(SMBus=Bus, i2c_msg=Message)
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, smbus2=module), \
              mock.patch.object(mass_flow.time, 'monotonic', side_effect=lambda: clock[0]):
-            reader.begin_recording(directory, 'RUN001', 0)
+            capture = mock.Mock()
+            reader.begin_recording(capture, 0)
             reader._read_loop()
             state = reader.end_recording()
-            with (Path(directory) / 'RUN001_MASS_FLOW.csv').open() as source:
-                rows = list(csv.DictReader(source))
+            rows = [call.args[2] for call in capture.append.call_args_list]
         self.assertEqual(state['samples'], 1)
         self.assertEqual(state['sensor_errors'], 2)
         self.assertEqual(state['reconnects'], 2)
@@ -189,8 +185,8 @@ class MassFlowTests(unittest.TestCase):
         self.assertEqual(waits.count(0.050), 3)
         self.assertEqual(waits.count(1.0), 2)
         self.assertEqual([row['Mass_Flow_Status'] for row in rows],
-                         ['warming_up', 'i2c_error', 'warming_up', 'crc_error', 'warming_up', 'ok', 'stopped'])
-        self.assertEqual(rows[-2]['Mass_Flow_Air_Raw'], str(0x123456))
+                         [1, 3, 1, 2, 1, 0, 5])
+        self.assertEqual(rows[-2]['Mass_Flow_Air_Raw'], 0x123456)
 
     def test_unavailable_bus_retries_and_missing_dependency_is_visible(self):
         reader = mass_flow.MassFlowReader()
@@ -207,20 +203,28 @@ class MassFlowTests(unittest.TestCase):
         self.assertEqual(reader.snapshot()['status'], 'disconnected')
         self.assertIn('Install smbus2', reader.snapshot()['i2c_error'])
 
-    def test_session_closes_flow_recording_when_vn300_fails(self):
+    def test_session_retains_flow_when_vn300_is_missing(self):
         reader = mass_flow.MassFlowReader()
+        logger.active_session_stop.clear()
+        self.addCleanup(logger.active_session_stop.clear)
+
+        def unplugged(*args, **kwargs):
+            reader.accept_packet(FIXED_PACKET)
+            logger.active_session_stop.set()
+            raise OSError('VN300 missing')
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with mock.patch.object(logger.serial, 'Serial', side_effect=OSError('VN300 missing')):
-                with self.assertRaises(OSError):
-                    logger.run_session('/dev/test-vn300', 921600, root, root, mass_flow=reader)
+            with mock.patch.object(logger.serial, 'Serial', side_effect=unplugged):
+                logger.run_session('/dev/test-vn300', 921600, root, root, mass_flow=reader)
             self.assertFalse(reader.snapshot()['recording'])
-            self.assertIsNone(reader.file)
-            self.assertEqual(len(list(root.glob('*_MASS_FLOW.csv'))), 1)
+            self.assertIsNone(reader.writer)
+            self.assertEqual(len(observed(next(root.glob('*.ld')), 'Mass_Flow_Air_slm')), 1)
             metadata = json.loads(next(root.glob('*_session_metadata.json')).read_text())
             self.assertEqual(metadata['mass_flow']['transport'], 'pi-i2c')
             self.assertEqual(metadata['mass_flow']['i2c_bus'], 1)
             self.assertFalse(metadata['mass_flow']['recording'])
+            self.assertEqual(metadata['vn300_status'], 'disconnected')
 
     def test_settings_validation_and_saved_uno_migration(self):
         for bus, hz in ((-1, 50), (True, 50), (1.5, 50), (1, 0), (1, 1001), (1, float('nan'))):

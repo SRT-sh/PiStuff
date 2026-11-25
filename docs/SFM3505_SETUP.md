@@ -2,7 +2,7 @@
 
 Connect the Sensirion SFM3505-300 / SFM3505-300-X directly to the Pi.
 The Uno keeps steering on A0 and analog airspeed on A1. Mass flow has its own
-reader, live status, and CSV; it does not require an Arduino port or calibration.
+reader, live status, and logging. It operates independently of the Arduino port and calibration.
 
 ## Wiring
 
@@ -79,17 +79,23 @@ of `/api/latest.steering`. Readings stream whenever the configured service runs,
 including while idle and during setup. Start/Stop Log and GPIO recording controls
 attach/detach mass flow capture with the other run files.
 
-Each run writes `<run-prefix>_MASS_FLOW.csv`, with the common
-`Pi_Logger_Elapsed_Time_s` origin and `System_Time_ISO`, followed by:
+The run's `.ld` contains `Mass_Flow_Air_Raw`, `Mass_Flow_O2_Raw`,
+`Mass_Flow_Air_slm`, `Mass_Flow_O2_slm`, `Mass_Flow_Outside_Range`, and
+`Mass_Flow_Status`. Missing flow values remain gaps. Outside range is
+`1` when either flow is outside the nominal range and `0` otherwise.
 
-```text
-Mass_Flow_Status,Mass_Flow_Air_Raw,Mass_Flow_O2_Raw,Mass_Flow_Air_slm,Mass_Flow_O2_slm,Mass_Flow_Range
-```
+| Status code | Meaning |
+| --- | --- |
+| 0 | Valid sample |
+| 1 | Warming up |
+| 2 | CRC error |
+| 3 | I²C error |
+| 4 | Disconnected |
+| 5 | Stopped |
 
-Fault/warm-up rows have blank flow fields. Session metadata stores the independent
-`mass_flow` snapshot, including bus, address, scale, reference conditions,
-successful sample counts, recording counts, retries, and errors. Stopping a run
-flushes and fsyncs the CSV; idle sensor reads continue.
+Session metadata contains the `mass_flow` snapshot with the bus, address, scale,
+reference conditions, sample counts, retries and errors. Stopping a run
+finalizes the LD while live sensor reads continue.
 
 The reader sends stop (`0x3FF9`), waits at least 1 ms, starts continuous measurement
 (`0x3603`), and waits 50 ms before reading. Each raw nine-byte read contains three

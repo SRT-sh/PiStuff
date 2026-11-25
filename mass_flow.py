@@ -1,13 +1,9 @@
 """Direct Raspberry Pi I2C acquisition and run capture for Sensirion SFM3505."""
 
-import csv
-import datetime as dt
 import logging
 import math
-import os
 import threading
 import time
-from pathlib import Path
 
 
 SFM3505_ADDRESS = 0x2E
@@ -15,8 +11,8 @@ SFM3505_START = 0x3603
 SFM3505_STOP = 0x3FF9
 SFM3505_OFFSET = 8388608
 SFM3505_SCALE = 25600
-FLOW_COLUMNS = ["Mass_Flow_Status", "Mass_Flow_Air_Raw", "Mass_Flow_O2_Raw",
-                "Mass_Flow_Air_slm", "Mass_Flow_O2_slm", "Mass_Flow_Range"]
+FLOW_STATUS_CODES = {"ok": 0, "warming_up": 1, "crc_error": 2,
+                     "i2c_error": 3, "disconnected": 4, "stopped": 5}
 
 
 def crc8(data):
@@ -57,9 +53,8 @@ class MassFlowReader:
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.thread = None
-        self.file = self.writer = None
+        self.writer = None
         self.session_start = None
-        self.last_flush = 0.0
         self.state = {
             "enabled": True, "sensor": "SFM3505", "transport": "pi-i2c",
             "i2c_bus": bus, "device": f"/dev/i2c-{bus}", "i2c_address": SFM3505_ADDRESS,
@@ -85,44 +80,15 @@ class MassFlowReader:
         self.thread = threading.Thread(target=self._read_loop, name="mass-flow-i2c", daemon=True)
         self.thread.start()
 
-    def begin_recording(self, log_dir, file_prefix, session_start):
+    def begin_recording(self, capture, session_start):
         with self.lock:
-            self.end_recording()
-            self.state.update(recorded_samples=0, write_error="")
+            self.writer = capture
             self.session_start = session_start
-            path = Path(log_dir) / f"{file_prefix}_MASS_FLOW.csv"
-            try:
-                self.file = path.open("w", newline="", encoding="utf-8")
-                self.writer = csv.writer(self.file)
-                self.writer.writerow(["Pi_Logger_Elapsed_Time_s", "System_Time_ISO", *FLOW_COLUMNS])
-                self.file.flush()
-                self.last_flush = time.monotonic()
-                self.state["recording"] = True
-                logging.info("Mass flow CSV output: %s", path)
-            except OSError as exc:
-                self._write_failed(exc)
-
-    def _write_failed(self, exc):
-        self.state.update(write_error=str(exc), recording=False)
-        logging.error("Mass flow CSV write failed: %s", exc)
-        self.writer = None
-        if self.file:
-            try:
-                self.file.close()
-            except OSError:
-                pass
-        self.file = None
+            self.state.update(recorded_samples=0, write_error="", recording=True)
 
     def end_recording(self):
         with self.lock:
-            if self.file:
-                try:
-                    self.file.flush()
-                    os.fsync(self.file.fileno())
-                    self.file.close()
-                except OSError as exc:
-                    self._write_failed(exc)
-            self.file = self.writer = None
+            self.writer = None
             self.state["recording"] = False
             return self.snapshot()
 
@@ -150,20 +116,20 @@ class MassFlowReader:
                 self.state["sensor_errors"] += 1
             if self.writer and received_at >= self.session_start:
                 try:
-                    self.writer.writerow([
-                        f"{received_at - self.session_start:.6f}",
-                        dt.datetime.now().astimezone().isoformat(timespec="milliseconds"),
-                        reading["sample_status"], reading["air_raw"], reading["o2_raw"],
-                        "" if reading["air_slm"] is None else f'{reading["air_slm"]:.6f}',
-                        "" if reading["o2_slm"] is None else f'{reading["o2_slm"]:.6f}', reading["range"],
-                    ])
+                    self.writer.append("F", received_at - self.session_start, {
+                        "Mass_Flow_Status": FLOW_STATUS_CODES.get(reading["sample_status"], -1),
+                        "Mass_Flow_Air_Raw": reading["air_raw"],
+                        "Mass_Flow_O2_Raw": reading["o2_raw"],
+                        "Mass_Flow_Air_slm": reading["air_slm"],
+                        "Mass_Flow_O2_slm": reading["o2_slm"],
+                        "Mass_Flow_Outside_Range": (reading["range"] == "outside_range") if status == "online" else None,
+                    }, hz=round(self.sample_hz))
                     if status == "online":
                         self.state["recorded_samples"] += 1
-                    if received_at - self.last_flush >= 1.0:
-                        self.file.flush()
-                        self.last_flush = received_at
                 except OSError as exc:
-                    self._write_failed(exc)
+                    self.state.update(write_error=str(exc), recording=False)
+                    self.writer = None
+                    logging.error("Mass flow log write failed: %s", exc)
 
     def _read_loop(self):
         # Raw I2C messages: SMBus register/block helpers add bytes this sensor

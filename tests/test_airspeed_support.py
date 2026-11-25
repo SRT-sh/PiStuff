@@ -1,5 +1,5 @@
-"""Paired Arduino analog input, nonlinear conversion, and API/CSV consistency."""
-import csv
+"""Paired Arduino analog input, nonlinear conversion, and API/LD consistency."""
+import math
 import json
 import tempfile
 import time
@@ -7,7 +7,7 @@ import unittest
 import urllib.request
 from pathlib import Path
 
-from test_vn300_button_logger import logger
+from test_vn300_button_logger import logger, ld_data, make_ld_capture
 from logger import AirspeedCalibration
 from logger import SteeringCalibration, SteeringReader
 
@@ -64,25 +64,25 @@ class AirspeedTests(unittest.TestCase):
         self.assertEqual(current["raw"], original["raw"])
         self.assertEqual(current["airspeed"]["voltage_v"], original["airspeed"]["voltage_v"])
 
-    def test_csv_preserves_both_voltages_and_speeds_on_same_row(self):
+    def test_ld_preserves_both_voltages_and_speeds_on_same_clock(self):
         stream = reader()
         with tempfile.TemporaryDirectory() as directory:
-            stream.begin_recording(directory, "RUN001", 10)
+            capture = make_ld_capture(directory)
+            stream.begin_recording(capture, 10)
             stream.accept_line(b"1.540,1.450", 10.5)
             stream.accept_line(b"3.363,3.300", 10.6)
             state = stream.end_recording()
-            with (Path(directory) / "RUN001_STEERING.csv").open() as f:
-                rows = list(csv.DictReader(f))
-            self.assertEqual(len(rows), 2)
-            self.assertEqual(rows[0]["Pi_Logger_Elapsed_Time_s"], "0.500000")
-            self.assertEqual(float(rows[0]["Steering_Voltage_V"]), 1.54)
-            self.assertEqual(int(rows[0]["Steering_Raw"]), 315)
-            self.assertEqual(float(rows[0]["Steering_Angle_deg"]), 0)
-            self.assertEqual(float(rows[0]["Airspeed_Voltage_V"]), 1.45)
-            self.assertEqual(float(rows[0]["Airspeed_mps"]), 2.5)
-            self.assertEqual(rows[1]["Airspeed_mps"], "")
-            self.assertEqual(rows[1]["Airspeed_mph"], "")
-            self.assertEqual(rows[1]["Airspeed_Range"], "above_range")
+            capture.finish()
+            data = ld_data(capture.path)
+            self.assertEqual(data["Airspeed_mps"][0], 10)
+            self.assertAlmostEqual(data["Steering_Voltage_V"][1][5], 1.54)
+            self.assertEqual(data["Steering_Raw"][1][5], 315)
+            self.assertEqual(data["Steering_Angle_deg"][1][5], 0)
+            self.assertAlmostEqual(data["Airspeed_Voltage_V"][1][5], 1.45)
+            self.assertEqual(data["Airspeed_mps"][1][5], 2.5)
+            self.assertTrue(math.isnan(data["Airspeed_mps"][1][6]))
+            self.assertTrue(math.isnan(data["Airspeed_mph"][1][6]))
+            self.assertEqual(data["Airspeed_Range"][1][6], 1)
             self.assertEqual(state["recorded_samples"], 2)
 
     def test_air_channel_marks_stale_when_serial_stops(self):

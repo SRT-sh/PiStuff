@@ -7,7 +7,7 @@
 <div class="statusbar"><span><span class="status-dot" id="connectionDot"></span><b id="connectionState">Connecting</b></span><div class="storage-summary"><span><b id="storageLabel">Pi storage</b><b id="globalStorage">Checking</b></span><meter id="storageMeter" min="0" max="1" value="0" aria-label="Available Pi storage"></meter><small id="logStorage"></small></div></div>
 <div class="header-control"><button id="logControl" type="button" disabled>Start Log</button><button id="setupStream" type="button" class="secondary" title="Show live sensor data without recording" disabled>Start stream</button><span id="logControlStatus" aria-live="polite"></span></div>
 </header>
-<nav aria-label="Main navigation"><a href="/track" data-route="track">01 <span>Track</span></a><a href="/sensors" data-route="sensors">02 <span>Sensors</span></a><a href="/sessions" data-route="sessions">03 <span>Sessions</span></a><a href="/analysis" data-route="analysis">04 <span>Analysis</span></a><a href="/models" data-route="models">05 <span>Models</span></a><a href="/setup" data-route="setup">06 <span>Setup</span></a><a href="/help" data-route="help">07 <span>Help</span></a></nav>
+<nav aria-label="Main navigation"><a href="/track" data-route="track"><span>Track</span></a><a href="/sensors" data-route="sensors"><span>Sensors</span></a><a href="/sessions" data-route="sessions"><span>Sessions</span></a><a href="/timeline" data-route="timeline"><span>Timeline</span></a><a href="/analysis" data-route="analysis"><span>Analysis</span></a><a href="/models" data-route="models"><span>Models</span></a><a href="/setup" data-route="setup"><span>Setup</span></a></nav>
 <main id="main">
 <div id="pageNotice" class="notice" role="status" hidden></div>
 <div data-page="track" class="page-content track-page">
@@ -16,9 +16,10 @@
 <div class="track-run-summary"><span>Recording <b id="status" class="pill off">unknown</b></span><span>Driver <b id="globalDriver">—</b></span><span>Run <b id="globalRun">—</b></span></div>
 <div class="track-run-actions"><button id="editRunInfo" type="button" class="track-link" aria-expanded="false" aria-controls="runInfo">Edit run info</button><a href="/setup#setupPanel" class="track-link">Timing setup ↗</a></div>
 </div>
+<p id="runReadiness" class="track-timing-status" aria-live="polite">Checking recording readiness</p>
 <p id="timingStatus" class="track-timing-status">Waiting for device data</p>
 <div id="runInfo" class="run-info" hidden>
-<p class="run-info-note">Applies to next log. The current recording keeps the info it started with.</p>
+<p class="run-info-note">For the next recording.</p>
 <div class="form">
 <label>Next Run<div id="nextRun" class="next-run">--</div></label>
 <label>Driver<input id="driver" autocomplete="off"></label>
@@ -56,17 +57,16 @@
 <div class="track-reading"><div class="label">Live Delta</div><div id="deltaTime" class="value">--</div></div>
 </div>
 </section>
-<section class="panel trace-panel"><div class="trace-toolbar"><h2>Run trace &amp; speed</h2><div class="trace-legend"><span class="trace-current">Current</span><span class="trace-best">Best</span></div></div><div class="trace-layout"><canvas id="trackPlot" width="900" height="360" tabindex="0" aria-label="Run trace. Hover or tap to inspect speed. Use arrow keys to inspect samples and Escape to clear."></canvas><canvas id="plot" width="900" height="360" tabindex="0" aria-label="Speed history. Hover or tap to locate a sample on the trace. Use arrow keys to inspect samples and Escape to clear."></canvas><div id="traceTooltip" class="trace-tooltip" role="tooltip" hidden></div></div><output id="traceReadout" class="trace-readout">Hover or tap the trace to inspect speed. Arrow keys also select samples.</output></section>
+<section class="panel trace-panel"><div class="trace-toolbar"><h2>Run trace &amp; speed</h2><div class="trace-legend"><span class="trace-current">Current</span><span class="trace-best">Best</span></div></div><div class="trace-layout"><canvas id="trackPlot" width="900" height="360" tabindex="0" aria-label="Run trace. Hover or tap to inspect speed. Use arrow keys to inspect samples and Escape to clear."></canvas><canvas id="plot" width="900" height="360" tabindex="0" aria-label="Speed history. Hover or tap to locate a sample on the trace. Use arrow keys to inspect samples and Escape to clear."></canvas><div id="traceTooltip" class="trace-tooltip" role="tooltip" hidden></div></div><output id="traceReadout" class="trace-readout"></output></section>
 <section class="panel track-secondary">
 <details id="completedRuns" class="track-disclosure"><summary><span>Completed runs</span><span id="completedSummary" class="track-disclosure-status">No completed runs yet</span></summary>
-<div class="table-scroll"><table><thead><tr><th>#</th><th>Type</th><th>Time</th><th>Delta</th><th>Warning</th></tr></thead><tbody id="laps"></tbody></table></div>
-<p id="completedEmpty" class="track-empty">Completed laps and runs will appear here.</p>
+<div id="completedTable" class="table-scroll" hidden><table><thead><tr><th>#</th><th>Type</th><th>Time</th><th>Delta</th><th>Warning</th></tr></thead><tbody id="laps"></tbody></table></div>
 </details>
 <div class="track-diagnostics">
 <details id="trackDiagnostics" class="track-disclosure"><summary><span>Diagnostics</span><span id="trackHealth" class="track-disclosure-status">Waiting for data</span></summary>
 <div class="track-diagnostic-grid">
 <div class="track-diagnostic"><div class="label">GPS</div><div id="gps" class="value small">--</div></div>
-<div class="track-diagnostic track-stream"><div class="label">Stream</div><div id="stream" class="health-stats"><span><b id="streamHz">—</b><small>Hz</small></span><span><b id="streamQueue">0</b><small>Queue</small></span><span><b id="streamAge">—</b><small>Age · s</small></span></div><div id="streamErrors" class="health-errors">CRC 0 · gaps 0 · full 0</div></div>
+<div class="track-diagnostic track-stream"><div class="label">Stream</div><div id="stream" class="health-stats"><span><b id="streamHz">—</b><small>Hz</small></span><span><b id="streamQueue">0</b><small>Backlog · ms</small></span><span><b id="streamAge">—</b><small>Age · s</small></span></div><div id="streamErrors" class="health-errors">CRC 0 · gaps 0 · reconnects 0</div></div>
 <div class="track-diagnostic"><div class="label">Log</div><div id="logHealth" class="value small">--</div></div>
 <div class="track-diagnostic"><div class="label">Pi CPU</div><div id="cpuTemp" class="value small">--</div></div>
 </div>
@@ -84,40 +84,94 @@
 <p id="canScalingStatus" role="status"></p>
 </section></div>
 <div data-page="sessions" class="page-content" hidden>
-<section class="panel"><div class="section-heading"><div><h2>Session library</h2></div><a href="/api/download_logs" class="button">Download All Logs</a></div><div class="filters"><label>Find a session<input id="sessionSearch" type="search" placeholder="Run, driver, course…"></label><label>Source<select id="sessionOrigin"><option value="">All sources</option><option value="current">Current storage</option><option value="pi-local">Pi local</option><option value="imported">Imported</option></select></label><button id="refreshSessions" class="secondary">Refresh library</button></div><div id="sessionList" class="session-list"></div></section>
-<section class="panel"><h2>Import saved logs &amp; model inputs</h2><p>CSV · ZIP · BIN · JSON · TIR · DBC. Up to 256 MiB; import between runs.</p><label class="upload">Saved files<input id="importFiles" type="file" multiple accept=".zip,.csv,.bin,.json,.tir,.TIR,.dbc"></label><button id="importButton">Import files</button><span id="importStatus" role="status"></span></section>
+<section class="panel">
+<div class="section-heading"><h2>Session library</h2><div class="session-library-actions"><button id="refreshSessions" type="button" class="secondary">Refresh library</button><button id="downloadAll" type="button" aria-controls="archivePanel">Download All .ld</button></div></div>
+<section id="archivePanel" class="panel archive-panel" hidden aria-labelledby="archiveHeading">
+<h2 id="archiveHeading">Prepare download</h2>
+<progress id="archiveProgress" max="100" value="0" aria-label="ZIP preparation progress"></progress>
+<p id="archiveStatus" role="status"></p>
+<p id="archiveFile" class="archive-file"></p>
+<div class="actions"><button id="archiveCancel" type="button" class="secondary" hidden>Cancel preparation</button><a id="archiveReady" class="button" href="#" hidden>Download ZIP</a></div>
+</section>
+<div class="session-filters" role="group" aria-label="Sort and filter sessions">
+<label>Find a session<input id="sessionSearch" type="search" placeholder="Run, driver, course…"></label>
+<label>Sort by date<select id="sessionSort"><option value="newest">Newest first</option><option value="oldest">Oldest first</option></select></label>
+<label>Driver<select id="sessionDriver"><option value="">All drivers</option></select></label>
+<label>Course<select id="sessionCourse"><option value="">All courses</option></select></label>
+<label>Test type<select id="sessionType"><option value="">All test types</option></select></label>
+<label>Source<select id="sessionOrigin"><option value="">All sources</option><option value="current">Current storage</option><option value="pi-local">Pi local</option><option value="imported">Imported</option></select></label>
 </div>
-<div data-page="analysis" class="page-content" hidden><section class="panel"><div class="section-heading"><div><h2>Build an analysis</h2></div><a class="button secondary" href="/sessions">Import / browse sessions</a></div><form id="analysisForm"><label>Analysis tool<select id="analysisCommand"><option value="laps">Laps, sectors &amp; session comparisons</option><option value="gg">G-G plots &amp; driver envelopes</option></select></label><div class="job-intro" id="analysisIntro"></div><fieldset><legend>Source sessions</legend><div class="session-picker" id="analysisSessions"></div></fieldset><div id="analysisParameters"></div><div class="actions"><button type="submit" id="runAnalysis">Queue analysis</button><span id="analysisStatus" role="status"></span></div></form></section><section class="panel"><h2>Saved analysis &amp; worker queue</h2><p>Analysis pauses during capture.</p><div id="analysisJobs"></div></section></div>
-<div data-page="models" class="page-content" hidden><section class="panel"><div class="section-heading"><div><h2>Vehicle &amp; tire models</h2></div><a class="button secondary" href="/sessions">Import TIR / CSV files</a></div><form id="modelsForm"><label>Model<select id="modelsCommand"><option value="tire-model">Theoretical tire envelope</option><option value="minimum-lap">Minimum-lap model</option><option value="tire-comparison">LC0 / R20 tire comparison</option></select></label><div class="job-intro" id="modelsIntro"></div><fieldset><legend>Source sessions (optional attribution)</legend><div class="session-picker" id="modelsSessions"></div></fieldset><div id="modelsParameters"></div><div class="actions"><button type="submit" id="runModel">Queue model</button><span id="modelsStatus" role="status"></span></div></form></section><section class="panel"><h2>Saved model results</h2><div id="modelsJobs"></div></section></div>
+<p id="sessionCount" class="session-meta" role="status"></p>
+<span id="sessionRecoveryStatus" role="status"></span>
+<div id="sessionList" class="session-list"></div>
+</section>
+<section class="panel"><h2>Import files</h2><label class="upload">Logs or model inputs (256 MiB max)<input id="importFiles" type="file" multiple accept=".zip,.ld,.ldx,.blf,.csv,.bin,.json,.tir,.TIR,.dbc"></label><button id="importButton">Import files</button><span id="importStatus" role="status"></span></section>
+</div>
+<div data-page="timeline" class="page-content" hidden>
+<section class="panel"><div class="section-heading"><h2>Run timeline</h2><a href="/sessions">Browse sessions</a></div>
+<label>Saved run<select id="timelineSession"><option value="">Choose a finished recording</option></select></label>
+<p id="timelineStatus" role="status"></p>
+<div id="timelineControls" hidden>
+<p id="timelineClock"></p><div id="timelineWarnings" class="notice" hidden></div>
+<details><summary id="timelineChannelSummary">Choose channels</summary><label>Find a channel<input id="timelineSearch" type="search" placeholder="RPM, steering, flow, acceleration…"></label><div id="timelineChannels" class="timeline-channels"></div></details>
+<form id="timelineWindow" class="filters timeline-window">
+<label>Start (s)<input id="timelineStart" type="number" min="0" step="any" required></label>
+<label>End (s)<input id="timelineEnd" type="number" min="0" step="any" required></label>
+<label>Maximum sample age (s)<input id="timelineGap" type="number" min="0.001" max="10" step="any" value="0.25" required></label>
+<button id="timelineApply" type="submit">Update plots</button><button id="timelineFull" type="button" class="secondary">Whole run</button>
+</form>
+<div class="timeline-inspection"><label>Inspect time (s)<input id="timelineCursor" type="range" step="0.001" min="0" max="1" value="0"></label><output id="timelineTime">0.000 s</output></div>
+<div id="timelinePlots" class="timeline-plots"></div>
+<p id="timelineResolution"></p>
+<div class="actions"><label>CSV sample rate (Hz)<input id="timelineHz" type="number" min="1" max="200" value="50" step="any"></label><label class="timeline-all"><input id="timelineAll" type="checkbox">Include all recorded numeric channels</label><button id="timelineExport" type="button" class="secondary">Download combined CSV</button></div>
+</div></section></div>
+<div data-page="analysis" class="page-content" hidden><section class="panel"><div class="section-heading"><h2>Analysis</h2><a class="button secondary" href="/sessions">Browse sessions</a></div><form id="analysisForm"><label>Analysis tool<select id="analysisCommand"><option value="laps">Laps, sectors &amp; session comparisons</option><option value="gg">G-G plots &amp; driver envelopes</option></select></label><fieldset><legend>Source sessions</legend><div class="session-picker" id="analysisSessions"></div></fieldset><div id="analysisParameters"></div><div id="analysisIntro"></div><div class="actions"><button type="submit" id="runAnalysis">Queue analysis</button><span id="analysisStatus" role="status"></span></div></form></section><section class="panel"><h2>Analysis jobs</h2><div id="analysisJobs"></div></section></div>
+<div data-page="models" class="page-content" hidden><section class="panel"><div class="section-heading"><h2>Vehicle &amp; tire models</h2><a class="button secondary" href="/sessions">Import TIR / CSV files</a></div><form id="modelsForm"><label>Model<select id="modelsCommand"><option value="tire-model">Theoretical tire envelope</option><option value="minimum-lap">Minimum-lap model</option><option value="tire-comparison">LC0 / R20 tire comparison</option></select></label><fieldset><legend>Source sessions (optional)</legend><div class="session-picker" id="modelsSessions"></div></fieldset><div id="modelsParameters"></div><div id="modelsIntro"></div><div class="actions"><button type="submit" id="runModel">Queue model</button><span id="modelsStatus" role="status"></span></div></form></section><section class="panel"><h2>Model jobs</h2><div id="modelsJobs"></div></section></div>
 <div data-page="setup" class="page-content" hidden>
-<section class="panel"><h2>Sensor &amp; device settings</h2><p>Device settings require a service restart. Save between runs.</p><div id="effectiveSettings" class="notice"></div><form id="settingsForm"><div class="form" id="deviceFields"></div><details><summary>CAN &amp; connection settings</summary><div class="form" id="canFields"></div><p>The supplied MoTeC M1 reference map is used by default. <a href="/examples/motec_m1_reference.csv" download>Download map</a>. Import a DBC or custom map in Sessions to override it. DBC takes precedence. Set the actual CAN bitrate for bandwidth estimation; this must match the adapter configuration.</p><div id="canLibrary"></div></details><details><summary>GPIO, network &amp; additional device settings</summary><div class="form" id="advancedDeviceFields"></div></details><button type="submit">Save device settings</button><span id="deviceSettingsStatus" role="status"></span></form></section><section class="panel" id="steeringCalibrationPanel">
-<h2>Steering Calibration</h2>
-<p class="next-run">Stationary car. Left angle negative; right positive. Save between runs.</p>
-<div class="form">
-<label>Left raw<input id="raw_left" type="number" step="any"></label>
-<button class="secondary steering-capture" data-point="raw_left" type="button">Capture Left</button>
-<label>Center raw<input id="raw_center" type="number" step="any"></label>
-<button class="secondary steering-capture" data-point="raw_center" type="button">Capture Center</button>
-<label>Right raw<input id="raw_right" type="number" step="any"></label>
-<button class="secondary steering-capture" data-point="raw_right" type="button">Capture Right</button>
-<label>Left angle deg<input id="left_angle_deg" type="number" step="any" placeholder="measured negative angle"></label>
-<label>Right angle deg<input id="right_angle_deg" type="number" step="any" placeholder="measured positive angle"></label>
-<button id="saveSteeringCalibration" class="save-button" type="button">Save Steering Calibration</button>
-<div id="steeringCalibrationSaveStatus" class="save-status" aria-live="polite"></div>
+<section class="panel">
+<h2>Device settings</h2>
+<form id="settingsForm">
+<div class="form" id="deviceFields"></div>
+<details class="settings-details"><summary>CAN settings</summary>
+<div class="form" id="canFields"></div>
+<p class="form-note">A DBC overrides the CAN map. Automatic logging requires a decoded RPM signal.</p>
+<div class="settings-links"><a href="/examples/motec_m1_reference.csv" download>Download default map</a><a href="/sessions">Import CAN files</a></div>
+<div id="canLibrary"></div>
+</details>
+<details class="settings-details"><summary>GPIO, network &amp; advanced settings</summary><div class="form" id="advancedDeviceFields"></div></details>
+<div class="actions"><button type="submit">Save device settings</button><span class="form-note">Requires a service restart.</span><span id="deviceSettingsStatus" role="status"></span></div>
+</form>
+<details id="effectiveSettings" class="settings-details" hidden><summary>Active configuration</summary>
+<dl><dt>Settings file</dt><dd id="settingsFilePath"></dd><dt>Data folder</dt><dd id="settingsDataPath"></dd></dl>
+<pre id="settingsEffectiveValues" class="document-text"></pre>
+</details>
+</section>
+<section class="panel" id="canMappingPanel">
+<div class="section-heading"><h2>CAN channel mappings</h2><a class="button secondary" id="downloadCanMap" href="/api/can_mapping/download" download>Download current map</a></div>
+<form id="canMappingForm">
+<div class="can-mapping-tools"><label>Find a channel<input id="canMappingSearch" type="search" placeholder="Name or CAN address"></label><button id="reloadCanMapping" type="button" class="secondary">Reload / discard edits</button><span id="canMappingCount" role="status"></span></div>
+<div class="table-scroll can-mapping-scroll"><table class="can-mapping-table"><thead><tr><th scope="col">Channel</th><th scope="col">CAN address (hex)</th><th scope="col">Layout</th><th scope="col">Source unit</th><th scope="col">Display unit</th></tr></thead><tbody id="canMappingRows"></tbody></table></div>
+<p id="canMappingEmpty" class="empty" hidden>No matching channels.</p>
+<div class="actions"><button id="saveCanMapping" type="submit" disabled>Save mappings &amp; units</button><span class="form-note">Addresses apply next run. Display units apply immediately.</span><span id="canMappingStatus" role="status">Loading CAN map…</span></div>
+</form></section>
+<section class="panel" id="steeringCalibrationPanel">
+<h2>Steering calibration</h2>
+<div class="form steering-fields">
+<div class="steering-point"><label>Left raw<input id="raw_left" type="number" step="any"></label><button class="secondary steering-capture" data-point="raw_left" type="button" aria-label="Capture left">Capture</button><label>Left angle (°)<input id="left_angle_deg" type="number" step="any" placeholder="Negative"></label></div>
+<div class="steering-point"><label>Center raw<input id="raw_center" type="number" step="any"></label><button class="secondary steering-capture" data-point="raw_center" type="button" aria-label="Capture center">Capture</button></div>
+<div class="steering-point"><label>Right raw<input id="raw_right" type="number" step="any"></label><button class="secondary steering-capture" data-point="raw_right" type="button" aria-label="Capture right">Capture</button><label>Right angle (°)<input id="right_angle_deg" type="number" step="any" placeholder="Positive"></label></div>
 </div>
+<div class="actions"><button id="saveSteeringCalibration" class="save-button" type="button">Save steering calibration</button><span class="form-note">Calibrate with the car stationary.</span><span id="steeringCalibrationSaveStatus" class="save-status" aria-live="polite"></span></div>
 </section>
 <section class="panel" id="setupPanel">
 <h2>Timing gates</h2>
-<div class="gate-toolbar"><label>Mode<select id="mode"><option value="lap">Lap</option><option value="autocross">Autocross</option></select></label><label>Area<select id="gateArea"><option value="ou">OU campus</option><option value="riverwind">Riverwind parking lots</option></select></label><button id="gateLocate" class="secondary" type="button">Center on GPS</button><span id="gateGpsStatus" role="status">GPS unavailable</span></div>
+<div class="gate-toolbar"><label>Mode<select id="mode"><option value="lap">Lap</option><option value="autocross">Autocross</option></select></label><label>Area<select id="gateArea"><option value="duck-pond">OU Duck Pond open east lot</option><option value="ou">OU campus overview</option><option value="riverwind">Riverwind open south lots</option></select></label><button id="gateLocate" class="secondary" type="button">Center on GPS</button><span id="gateGpsStatus" role="status">GPS unavailable</span></div>
 <div class="gate-actions"><button id="drawStart" type="button" class="secondary" aria-pressed="false">Draw start gate</button><button id="drawFinish" type="button" class="secondary finish" aria-pressed="false">Draw finish gate</button><button id="mapPan" type="button" class="secondary" aria-pressed="true">Pan</button><button id="mapZoomIn" type="button" class="secondary" aria-label="Zoom in">+</button><button id="mapZoomOut" type="button" class="secondary" aria-label="Zoom out">−</button><button id="mapReset" type="button" class="secondary">Fit area</button></div>
-<canvas id="gateMap" width="1100" height="600" aria-label="Offline timing map. Select Draw start or finish and tap two gate endpoints. Use GPS buttons or coordinates as alternatives."></canvas><div class="map-caption"><span id="gateMapStatus" role="status">Tap two endpoints to draw a gate. Drag to pan.</span><small id="mapAttribution">USGS / USDA · offline aerial imagery</small></div>
+<canvas id="gateMap" width="1100" height="600" aria-label="Offline timing map. Select Draw start or finish and tap two gate endpoints. Use GPS buttons or coordinates as alternatives."></canvas><div class="map-caption"><span id="gateMapStatus" role="status"></span><small id="mapAttribution">City of Norman · 2025 aerial imagery · offline</small></div>
 <div class="gps-gates"><div><h3>Start gate</h3><button type="button" class="secondary gps-capture" data-gate="start" data-endpoint="1">GPS → endpoint 1</button><button type="button" class="secondary gps-capture" data-gate="start" data-endpoint="2">GPS → endpoint 2</button><button type="button" class="gps-center" data-gate="start">Center gate on GPS</button></div><div class="finish"><h3>Finish gate</h3><button type="button" class="secondary gps-capture" data-gate="finish" data-endpoint="1">GPS → endpoint 1</button><button type="button" class="secondary gps-capture" data-gate="finish" data-endpoint="2">GPS → endpoint 2</button><button type="button" class="gps-center" data-gate="finish">Center gate on GPS</button></div></div>
-<div class="form gate-options"><label>Gate width · m<input id="gateWidth" type="number" min="1" max="100" step="1" value="12"></label><label>Travel heading · deg<input id="gateHeading" type="number" min="0" max="359.99" step="any" value="0"></label><button id="useGpsHeading" type="button" class="secondary">Use GPS heading</button><label>Min speed · mph<input id="min_speed_mph" type="number" step="0.5" value="5"></label><label>Min gap · s<input id="min_gap_s" type="number" step="0.5" value="8"></label></div>
+<div class="form gate-options"><label>Gate width (m)<input id="gateWidth" type="number" min="1" max="100" step="1" value="12"></label><label>Travel heading (°)<input id="gateHeading" type="number" min="0" max="359.99" step="any" value="0"></label><label>Minimum speed (mph)<input id="min_speed_mph" type="number" step="0.5" value="5"></label><label>Minimum gap (s)<input id="min_gap_s" type="number" step="0.5" value="8"></label></div>
 <details><summary>Gate coordinates</summary><div class="form">
-<label class="">Start LAT 1<input id="start_lat1" type="number" step="0.00000001"></label><label class="">Start LON 1<input id="start_lon1" type="number" step="0.00000001"></label><label class="">Start LAT 2<input id="start_lat2" type="number" step="0.00000001"></label><label class="">Start LON 2<input id="start_lon2" type="number" step="0.00000001"></label><label class="finish">Finish LAT 1<input id="finish_lat1" type="number" step="0.00000001"></label><label class="finish">Finish LON 1<input id="finish_lon1" type="number" step="0.00000001"></label><label class="finish">Finish LAT 2<input id="finish_lat2" type="number" step="0.00000001"></label><label class="finish">Finish LON 2<input id="finish_lon2" type="number" step="0.00000001"></label></div></details><div class="actions"><button id="saveConfig" type="button">Save timing</button><button id="resetTiming" type="button" class="secondary">Reset laps</button><span id="timingConfigSaveStatus" class="save-status" aria-live="polite"></span></div>
-</section><section class="panel"><h2>Airspeed calibration</h2><p>FS7002 estimate. Calibration curve: V → m/s; increasing, starting at zero speed.</p><form id="airForm"><label>Calibration JSON<textarea id="airCalibration" class="code-input" spellcheck="false" rows="12" required></textarea></label><div class="actions"><button type="submit">Save airspeed calibration</button><button id="airExample" type="button" class="secondary">Load typical-curve example</button><span id="airStatus" role="status"></span></div></form></section></div>
-<div data-page="help" class="page-content" hidden>
-<section class="panel about"><img src="/assets/team-car.jpg" alt="Sooner Racing Team formula car at the track"><div><p class="eyebrow">SOONER RACING TEAM</p><h2>From the car.<br>To the next run.</h2><p>Capture trustworthy data. Compare drivers. Turn each session into a better setup.</p><p>This console combines VN300 inertial and GPS data with steering, airspeed, SFM3505 mass flow, and optional passive CAN capture. All panel assets and analysis reports work offline.</p></div></section>
-<section class="panel"><h2>Trackside setup</h2><ol class="steps"><li><b>Connect hardware.</b> Match VN300 and app baud rates (default 921600). Give the VN300 and Arduino separate stable serial paths. Arduino defaults to 115200 baud. Connect SFM3505 to Pi I²C and enable Pi I²C mass flow in Setup (bus 1 by default). For Uno A0/A1 voltages, select a0-a1-volts. Restart the service after changing device settings.</li><li><b>Check storage and sensors.</b> Logs prefer a USB drive and fall back to ~/vn300_logs. Use setup streaming to check readings without recording. Check mass flow and sensor status on Sensors.</li><li><b>Prepare the run.</b> Save driver and setup metadata on Track. On Setup, calibrate steering and define the start/finish gates. Lap uses one gate; autocross uses two.</li><li><b>Record and review.</b> Start/Stop Log or GPIO 17 toggles recording. Hold the power button on GPIO 27 about two seconds to flush and shut down. Download and analyze after capture finishes.</li></ol><p>Before vehicle use, verify sensor signs, GPS timing gates, serial rates, calibration, CAN decoding, USB fallback, and clean shutdown on the Pi.</p></section>
-<section class="panel"><div class="section-heading"><div><h2>Instructions, plans &amp; reports</h2><p>Current README and historical references.</p></div><label>Find a document<input id="helpSearch" type="search" placeholder="CAN, steering, plans…"></label></div><div id="helpDocuments" class="document-grid"></div></section><section id="documentPanel" class="panel" hidden><h2 id="documentTitle"></h2><pre id="documentText" class="document-text"></pre></section></div>
-</main><footer><span>SOONER RACING TEAM</span><span>Telemetry &amp; Analysis · Local / offline console</span></footer><script src="/gates.js"></script><script src="/sensors.js"></script><script src="/trace.js"></script><script src="/app.js"></script></body></html>
+<label>Start latitude 1<input id="start_lat1" type="number" step="0.00000001"></label><label>Start longitude 1<input id="start_lon1" type="number" step="0.00000001"></label><label>Start latitude 2<input id="start_lat2" type="number" step="0.00000001"></label><label>Start longitude 2<input id="start_lon2" type="number" step="0.00000001"></label><label class="finish">Finish latitude 1<input id="finish_lat1" type="number" step="0.00000001"></label><label class="finish">Finish longitude 1<input id="finish_lon1" type="number" step="0.00000001"></label><label class="finish">Finish latitude 2<input id="finish_lat2" type="number" step="0.00000001"></label><label class="finish">Finish longitude 2<input id="finish_lon2" type="number" step="0.00000001"></label></div></details><div class="actions"><button id="saveConfig" type="button">Save timing</button><button id="resetTiming" type="button" class="secondary">Reset laps</button><button id="useGpsHeading" type="button" class="secondary">Use GPS heading</button><span id="timingConfigSaveStatus" class="save-status" aria-live="polite"></span></div>
+</section>
+<section class="panel"><h2>Airspeed calibration</h2><form id="airForm"><label>Calibration JSON (volts to m/s)<textarea id="airCalibration" class="code-input" spellcheck="false" rows="9" required></textarea></label><div class="actions"><button type="submit">Save airspeed calibration</button><button id="airExample" type="button" class="secondary">Load example</button><span id="airStatus" role="status"></span></div></form></section></div>
+</main><script src="/gates.js"></script><script src="/sensors.js"></script><script src="/trace.js"></script><script src="/timeline.js"></script><script src="/downloads.js"></script><script src="/app.js"></script></body></html>

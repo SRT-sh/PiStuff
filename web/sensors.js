@@ -162,7 +162,7 @@
       const key = row.key || [row.id, !!row.extended, row.channel || row.name].join('/'), nodeId = 'can/signal/' + key;
       const stale = canOffline || row.age_s >= 2 || !status.capturing, saved = row.scaling || {multiplier: 1, divider: 1}, draft = options.drafts?.get(key) || saved;
       parent.children.push(branch(nodeId, 'CAN · ' + (row.name || row.channel), [
-        leaf(nodeId + '/display', 'Calculated / displayed value', canDisplayValue(row), row.unit, {stale}),
+        leaf(nodeId + '/display', 'Calculated / displayed value', canDisplayValue(row), row.display_unit ?? row.unit, {stale}),
         leaf(nodeId + '/decoded', 'Decoded value', row.value, row.unit, {stale}),
         leaf(nodeId + '/raw', 'Raw signal value', row.raw, '', {stale}),
         leaf(nodeId + '/id', 'CAN identifier', row.id + (row.extended ? ' · extended' : ' · standard')),
@@ -170,7 +170,7 @@
         leaf(nodeId + '/message', 'Message', row.message),
         leaf(nodeId + '/age', 'Sample age', row.age_s, 's'),
         {id: nodeId + '/scaling', label: 'Display scaling', editor: {key, name: row.name || row.channel, multiplier: draft.multiplier, divider: draft.divider, busy: !!options.scalingBusy}}
-      ], {preview: canDisplayValue(row) + (row.unit ? ' ' + row.unit : ''), stale, status: canOffline ? 'Connection unavailable' : stale ? 'Stale' : 'Online', note: row.notes,
+      ], {preview: canDisplayValue(row) + ((row.display_unit ?? row.unit) ? ' ' + (row.display_unit ?? row.unit) : ''), stale, status: canOffline ? 'Connection unavailable' : stale ? 'Stale' : 'Online', note: row.notes,
         source: [row.id, row.channel, row.message, row.extended ? 'extended' : 'standard'].join(' · ')}));
     }
     const bandwidth = can.bandwidth || {}, available = Number.isFinite(bandwidth.percent);

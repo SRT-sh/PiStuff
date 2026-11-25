@@ -17,6 +17,9 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 from collections import defaultdict
+from contextlib import closing, contextmanager
+
+from motec_ld import navigation_channels, navigation_rows, read_channels
 
 
 # Vn300 Gg Lap Predictor
@@ -579,7 +582,8 @@ def parse_float(row: dict, name: str, default=0.0):
         value = row.get(name, default)
         if value in ("", None):
             return default
-        return float(value)
+        result = float(value)
+        return result if math.isfinite(result) else default
     except (TypeError, ValueError):
         return default
 
@@ -600,6 +604,8 @@ def parse_vn_time_seconds(value) -> float | None:
     try:
         numeric = float(value)
     except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric):
         return None
     hours = int(numeric // 10000)
     minutes = int((numeric - hours * 10000) // 100)
@@ -630,20 +636,32 @@ def unwrap_angle_rad(previous: float, current: float) -> float:
     return previous + (current - previous + math.pi) % (2.0 * math.pi) - math.pi
 
 
-def inspect_csv_fieldnames(path: Path) -> list[str]:
+def inspect_telemetry_fieldnames(path: Path) -> list[str]:
     try:
+        if path.suffix.lower() == ".ld":
+            channels = navigation_channels(read_channels(path))
+            return ["Pi_Elapsed_Time_s", *channels] if channels else []
         with path.open(newline="") as f:
             return list(csv.DictReader(f).fieldnames or [])
-    except OSError:
+    except (OSError, ValueError):
         return []
+
+
+@contextmanager
+def telemetry_rows(path: Path):
+    if path.suffix.lower() == ".ld":
+        with closing(navigation_rows(path)) as rows:
+            yield rows
+    else:
+        with path.open(newline="") as stream:
+            yield csv.DictReader(stream)
 
 
 def load_vnins(path: Path) -> list[Sample]:
     rows: list[Sample] = []
-    with path.open(newline="") as f:
-        reader = csv.DictReader(f)
+    with telemetry_rows(path) as reader:
         for i, row in enumerate(reader):
-            if row.get("Checksum_OK") not in ("True", "true", "1", "", None):
+            if row.get("Checksum_OK") not in (True, "True", "true", "1", "", None):
                 continue
             vn = parse_float(row, "Vel_N_mps")
             ve = parse_float(row, "Vel_E_mps")
@@ -1857,6 +1875,7 @@ def expand_input_paths(paths: list[Path], include_ascii: bool = False) -> list[P
         if path.is_dir():
             csv_paths.extend(sorted(path.rglob("*_VNINS.csv")))
             csv_paths.extend(sorted(path.rglob("*_BINARY.csv")))
+            csv_paths.extend(p for p in sorted(path.rglob("*.ld")) if inspect_telemetry_fieldnames(p))
         elif path.is_file():
             csv_paths.append(path)
     unique = []
@@ -1873,18 +1892,16 @@ def expand_input_paths(paths: list[Path], include_ascii: bool = False) -> list[P
     grouped = {}
     passthrough = []
     for path in unique:
-        if path.name.endswith("_BINARY.csv") or path.name.endswith("_VNINS.csv"):
-            entry = grouped.setdefault(session_key(path), {"binary": [], "ascii": []})
-            if path.name.endswith("_BINARY.csv"):
-                entry["binary"].append(path)
-            else:
-                entry["ascii"].append(path)
+        if path.suffix.lower() == ".ld" or path.name.endswith(("_BINARY.csv", "_VNINS.csv")):
+            entry = grouped.setdefault(session_key(path), {"ld": [], "binary": [], "ascii": []})
+            kind = "ld" if path.suffix.lower() == ".ld" else "binary" if path.name.endswith("_BINARY.csv") else "ascii"
+            entry[kind].append(path)
         else:
             passthrough.append(path)
 
     selected = list(passthrough)
     for entry in grouped.values():
-        selected.extend(sorted(entry["binary"] or entry["ascii"]))
+        selected.extend(sorted(entry["ld"] or entry["binary"] or entry["ascii"]))
     return sorted(selected, key=lambda p: str(p).lower())
 
 
@@ -2008,7 +2025,7 @@ def laps_main():
     args.out.mkdir(parents=True, exist_ok=True)
     csv_paths = expand_input_paths(args.csv_files, include_ascii=args.include_ascii)
     if not csv_paths:
-        raise SystemExit("No *_VNINS.csv or *_BINARY.csv files found in the selected input path(s).")
+        raise SystemExit("No VN300 telemetry LD or legacy VNINS/BINARY CSV files found.")
     metadata_path = args.metadata or latest_run_metadata_path(args.csv_files)
     metadata, _metadata_columns = load_metadata(metadata_path)
     if metadata_path:
@@ -2061,7 +2078,7 @@ def laps_main():
     segment_count = 0
     gg_prediction_segments = []
     for path_index, path in enumerate(csv_paths):
-        fieldnames = inspect_csv_fieldnames(path)
+        fieldnames = inspect_telemetry_fieldnames(path)
         samples = load_vnins(path)
         quality = data_quality_report(path, samples, fieldnames)
         quality_reports.append(quality)
@@ -2553,7 +2570,7 @@ def gg_run_analysis(args: argparse.Namespace):
     args.out.mkdir(parents=True, exist_ok=True)
     csv_paths = expand_input_paths(args.csv_files, include_ascii=args.include_ascii)
     if not csv_paths:
-        raise SystemExit("No *_VNINS.csv or *_BINARY.csv files found in the selected input path(s).")
+        raise SystemExit("No VN300 telemetry LD or legacy VNINS/BINARY CSV files found.")
 
     metadata_path = args.metadata or latest_run_metadata_path(args.csv_files)
     metadata, _metadata_columns = load_metadata(metadata_path)
@@ -2581,8 +2598,7 @@ def gg_run_analysis(args: argparse.Namespace):
             "excluded_hard_g_outlier": 0,
         })
 
-        with path.open(newline="") as f:
-            reader = csv.DictReader(f)
+        with telemetry_rows(path) as reader:
             for row in reader:
                 group["raw_rows"] += 1
                 allowed, reason, point = gg_point_allowed(row, args)
@@ -3066,6 +3082,12 @@ def model_local_xy(lat: np.ndarray, lon: np.ndarray) -> tuple[np.ndarray, np.nda
     return x, y
 
 
+def model_read_channels(path, columns):
+    if path.suffix.lower() == ".ld":
+        return pd.DataFrame.from_records(navigation_rows(path, columns, include_gaps=True), columns=sorted(columns))
+    return pd.read_csv(path, usecols=lambda name: name in columns)
+
+
 def model_load_reference_lap(
     path: Path,
     start_row: int,
@@ -3083,7 +3105,9 @@ def model_load_reference_lap(
         "Longitudinal_G",
         "Lateral_G",
     }
-    raw = pd.read_csv(path, usecols=lambda name: name in columns)
+    if path.suffix.lower() == ".ld":
+        columns.intersection_update(inspect_telemetry_fieldnames(path))
+    raw = model_read_channels(path, columns)
     segment = raw.iloc[start_row:start_row + samples].copy().reset_index(drop=True)
     if len(segment) != samples:
         raise SystemExit(f"Reference slice requested {samples} rows but only {len(segment)} were available")
@@ -3163,13 +3187,15 @@ def model_fit_propulsion_envelope(root: Path | None, run_ids: list[str]) -> tupl
     rows = []
     if root is not None and root.exists():
         for run_id in sorted(set(run_ids)):
-            matches = list(root.rglob(f"{run_id}_BINARY.csv"))
+            matches = sorted(p for p in root.rglob(f"{run_id}.ld") if inspect_telemetry_fieldnames(p))
+            if not matches:
+                matches = list(root.rglob(f"{run_id}_BINARY.csv"))
             if not matches:
                 continue
-            frame = pd.read_csv(
-                matches[0],
-                usecols=lambda name: name in {"Speed_mph", "Longitudinal_G", "Lateral_G", "PosUncertainty_m"},
-            )
+            columns = {"Speed_mph", "Longitudinal_G", "Lateral_G", "PosUncertainty_m"}
+            frame = model_read_channels(matches[0], columns)
+            if frame.empty or not columns.issubset(frame.columns):
+                continue
             for name in frame:
                 frame[name] = pd.to_numeric(frame[name], errors="coerce")
             clean = frame[
@@ -3505,6 +3531,7 @@ def model_run(args: argparse.Namespace) -> None:
     )
     if args.propulsion_root and not run_ids:
         run_ids = [p.stem.removesuffix("_BINARY") for p in args.propulsion_root.rglob("*_BINARY.csv")]
+        run_ids.extend(p.stem for p in args.propulsion_root.rglob("*.ld") if inspect_telemetry_fieldnames(p))
     propulsion, propulsion_rows = model_fit_propulsion_envelope(args.propulsion_root, run_ids)
 
     parameters = tire_read_tir_parameters(args.tir)

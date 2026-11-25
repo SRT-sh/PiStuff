@@ -12,6 +12,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import logger
+import legacy_ld
+import timeline
+from motec_ld import (NAV_COLUMNS, ascii_text, capture_info, navigation_channels, read_channels,
+                      read_ld_run_metadata, recover_capture)
+import archive_jobs
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -36,7 +41,45 @@ from urllib.parse import parse_qs, unquote
 
 APP_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD = 256 * 1024 * 1024
-ALLOWED_INPUTS = {'.csv', '.json', '.bin', '.tir', '.dbc'}
+ALLOWED_INPUTS = {'.csv', '.ld', '.ldx', '.blf', '.json', '.bin', '.tir', '.dbc'}
+
+# value_in_base = value * factor + offset; temperature needs both terms.
+CAN_UNIT_GROUPS = [
+    {'Pa': (1, 0), 'kPa': (1000, 0), 'MPa': (1e6, 0), 'bar': (1e5, 0), 'psi': (6894.757293168, 0)},
+    {'m/s': (1, 0), 'km/h': (1 / 3.6, 0), 'mph': (.44704, 0)},
+    {'m/s2': (1, 0), 'g': (9.80665, 0)},
+    {'°C': (1, 273.15), '°F': (5 / 9, 273.15 - 32 * 5 / 9), 'K': (1, 0)},
+    {'m': (1, 0), 'mm': (.001, 0), 'cm': (.01, 0), 'in': (.0254, 0), 'ft': (.3048, 0)},
+    {'deg': (math.pi / 180, 0), 'rad': (1, 0)},
+    {'rpm': (math.tau / 60, 0), 'deg/s': (math.pi / 180, 0), 'rad/s': (1, 0)},
+    {'s': (1, 0), 'ms': (.001, 0), 'min': (60, 0), 'h': (3600, 0)},
+    {'L': (.001, 0), 'mL': (1e-6, 0), 'µL': (1e-9, 0), 'm3': (1, 0)},
+    {'mL/s': (1e-6, 0), 'L/s': (.001, 0), 'L/min': (.001 / 60, 0), 'm3/s': (1, 0)},
+    {'mg': (1e-6, 0), 'kg': (1, 0)},
+    {'g/s': (.001, 0), 'kg/s': (1, 0)},
+    {'N': (1, 0), 'lbf': (4.4482216152605, 0)},
+    {'V': (1, 0), 'mV': (.001, 0)},
+    {'ratio': (1, 0), '%': (.01, 0)},
+]
+CAN_UNIT_ALIASES = {'G': 'g', 'm/s²': 'm/s2', 'm/s^2': 'm/s2',
+                    'degC': '°C', 'C': '°C', 'degF': '°F', 'F': '°F', 'uL': 'µL'}
+
+
+def can_unit_options(source):
+    unit = CAN_UNIT_ALIASES.get(source, source)
+    return next((list(group) for group in CAN_UNIT_GROUPS if unit in group), [unit])
+
+
+def convert_can_unit(value, source, target):
+    source, target = CAN_UNIT_ALIASES.get(source, source), CAN_UNIT_ALIASES.get(target, target)
+    if source == target:
+        return value
+    for group in CAN_UNIT_GROUPS:
+        if source in group and target in group:
+            sf, so = group[source]
+            tf, to = group[target]
+            return (value * sf + so - to) / tf
+    raise ValueError(f'Cannot convert {source or "unitless"} to {target or "unitless"}')
 
 
 def json_safe(value):
@@ -56,13 +99,34 @@ def atomic_json(path, data):
     temporary.replace(path)
 
 
-def safe_files(root):
+def atomic_bytes(path, data):
+    """Replace a file without exposing partial contents to acquisition."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.exists():
+            temporary.chmod(path.stat().st_mode & 0o777)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def safe_files(root, capture_dirs=None):
     """Never follow links from removable storage, imports, or result directories."""
     root = Path(root).absolute()
     if any(p.is_symlink() for p in (root, *root.parents)) or not root.is_dir():
         return
     for directory, dirs, files in os.walk(root, followlinks=False):
-        dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
+        if capture_dirs is not None:
+            capture_dirs.extend(path for name in dirs if name.endswith('.capture')
+                                and not (path := Path(directory) / name).is_symlink())
+        dirs[:] = [d for d in dirs if not d.endswith('.capture') and not (Path(directory) / d).is_symlink()]
         for name in files:
             path = Path(directory) / name
             if not path.is_symlink() and path.is_file():
@@ -73,24 +137,127 @@ def file_id(path):
     return hashlib.sha256(str(path.absolute()).encode()).hexdigest()[:24]
 
 
+def session_file_stem(path):
+    match = re.match(rf'^({legacy_ld.RUN_NAME})(?:_|\.)', path.name)
+    return match.group(1) if match else re.sub(
+        r'_(BINARY|VNINS|VNIMU|STEERING|MASS_FLOW|MOTEC_RAW_CAN|MOTEC_CHANNELS|session_metadata)$', '', path.stem)
+
+
+def read_session_metadata(path):
+    with path.open('rb') as stream:
+        content = stream.read(1024 * 1024 + 1)
+    if len(content) > 1024 * 1024:
+        raise ValueError('Session metadata is too large')
+    metadata = json.loads(content)
+    if not isinstance(metadata, dict):
+        raise ValueError('Metadata must be an object')
+    return metadata
+
+
+def attachment_name(name):
+    return re.sub(r'[^A-Za-z0-9_.-]', '_', name)
+
+
+def ld_download_name(path):
+    if path.suffix.lower() != '.ld':
+        return path.name
+
+    metadata = {}
+    sidecar = path.with_name(session_file_stem(path) + '_session_metadata.json')
+    if not sidecar.is_symlink() and sidecar.is_file():
+        try:
+            saved = read_session_metadata(sidecar).get('run_metadata')
+            if isinstance(saved, dict):
+                metadata = saved
+        except (OSError, ValueError):
+            pass
+    fields = ('course', 'test_type', 'driver')
+    if any(field not in metadata for field in fields):
+        try:
+            metadata = {**read_ld_run_metadata(path), **metadata}
+        except (OSError, ValueError):
+            pass
+
+    def filename_part(field):
+        value = metadata.get(field)
+        text = ascii_text(value, 48).decode('ascii') if isinstance(value, str) else ''
+        return re.sub(r'[^A-Za-z0-9]+', '-', text).strip('-')
+
+    event = '-'.join(filter(None, (filename_part('course'), filename_part('test_type'))))
+    suffix = ''.join('__' + part for part in (event, filename_part('driver')) if part)
+    if not suffix or path.stem.casefold().endswith(suffix.casefold()):
+        return attachment_name(path.name)
+    base = attachment_name(path.stem)
+    return base[:240 - len(suffix) - len(path.suffix)] + suffix + path.suffix
+
+
 def input_info(path, origin, name=None):
     item = {'id': file_id(path), 'name': name or path.name, 'size': path.stat().st_size, 'origin': origin}
     if path.suffix.lower() == '.csv':
         with path.open('rb') as stream:
             line = stream.readline(8192).decode('utf-8-sig', errors='replace')
+            if legacy_ld.legacy_kind(path.name):
+                item['legacy_samples'] = bool(stream.readline(8192).strip())
         try:
             item['columns'] = next(csv.reader([line]))
         except (csv.Error, StopIteration):
+            item['columns'] = []
+    elif path.suffix.lower() == '.ld':
+        try:
+            channels = read_channels(path)
+            item['columns'] = list(navigation_channels(channels))
+            item['readable_ld'] = bool(channels)
+        except (OSError, ValueError):
             item['columns'] = []
     return item
 
 
 def telemetry_input(item):
+    if item['name'].lower().endswith('.ld'):
+        return NAV_COLUMNS.issubset(item.get('columns', []))
     return item['name'].endswith(('_BINARY.csv', '_VNINS.csv')) or {'Pi_Elapsed_Time_s', 'Latitude_deg', 'Longitude_deg', 'Vel_N_mps', 'Vel_E_mps'}.issubset(item.get('columns', []))
 
 
 def capture_active():
     return logger.logging_requested.is_set() or logger.recording_busy.is_set() or bool(logger.latest_packet.get('logging'))
+
+
+def run_readiness(latest, storage, rpm, can_enabled):
+    if latest.get('web_only'):
+        return {'state': 'bench', 'issues': [], 'notes': []}
+    issues, notes = [], []
+    free = storage.get('free_bytes')
+    if free is None or latest.get('log_write_error'):
+        issues.append('Log storage unavailable')
+    elif free < logger.MIN_FREE_SPACE_BYTES or latest.get('log_health') == 'low disk space':
+        issues.append('Log storage low')
+    elif latest.get('log_destination') not in (None, 'flash drive'):
+        notes.append('Using Pi storage')
+    age = latest.get('live_capture_age_s')
+    if age is None:
+        age = latest.get('age_s')
+    if age is None or age >= 2 or latest.get('vn300_status') == 'disconnected':
+        issues.append('VN300 missing or stale' if latest.get('logging') or latest.get('setup_streaming')
+                      else 'Start stream to check VN300')
+    for key, name in (('steering', 'Steering'), ('mass_flow', 'Mass flow')):
+        sensor = latest.get(key, {})
+        if sensor.get('enabled') and sensor.get('status') != 'online':
+            issues.append(f'{name} {sensor.get("status", "unavailable")}')
+        elif sensor.get('write_error'):
+            issues.append(f'{name} write failed')
+    can = latest.get('can', {})
+    if can_enabled and (can.get('last_age_s') is None or can['last_age_s'] >= 2 or can.get('status') != 'online'):
+        issues.append('CAN missing or stale')
+    if rpm is not None:
+        if not rpm['mapped']:
+            issues.append('RPM trigger unmapped')
+        elif rpm['age_s'] is None or rpm['age_s'] >= 2:
+            issues.append('RPM trigger missing or stale')
+        elif rpm['armed']:
+            notes.append('RPM auto-start armed')
+        else:
+            notes.append('RPM auto-start manually overridden')
+    return {'state': 'check' if issues else 'ready', 'issues': issues, 'notes': notes}
 
 
 def analysis_schema():
@@ -113,15 +280,173 @@ def analysis_schema():
 
 
 class PanelService:
+    def _can_config(self):
+        config = logger.web_effective_can_config
+        if config is None:
+            effective = logger.web_effective_settings
+            config = logger.resolve_can_config({
+                'profile': Path(effective['can_profile']) if effective.get('can_profile') else None,
+                'signal_map': Path(effective.get('can_signal_map', logger.DEFAULT_CAN_SIGNAL_MAP)) if effective.get('can_signal_map', logger.DEFAULT_CAN_SIGNAL_MAP) else None,
+                'dbc': Path(effective['can_dbc']) if effective.get('can_dbc') else None,
+            })
+        return config
+
+    def _can_mapping(self):
+        config = self._can_config()
+        if config.get('dbc'):
+            return {'rows': [], 'editable': False, 'reason': 'A DBC is active. Select a CSV signal map and clear the DBC in device settings, then restart the service to edit addresses here.'}, None
+        if not config.get('signal_map'):
+            return {'rows': [], 'editable': False, 'reason': 'Raw-only CAN capture is selected. Select a CSV signal map in device settings and restart the service.'}, None
+        path = Path(config['signal_map']).expanduser().resolve()
+
+        def read(source):
+            content = source.read_bytes()
+            reader = csv.DictReader(io.StringIO(content.decode('utf-8-sig'), newline=''))
+            fields, rows = reader.fieldnames, list(reader)
+            if not fields or not ({'can_id', 'can_id_hex'} & set(fields)):
+                raise ValueError('The CAN map must contain a can_id or can_id_hex column')
+            if any(None in row or any(value is None for value in row.values()) for row in rows):
+                raise ValueError('The CAN map has incomplete or extra CSV fields')
+            items = []
+            for i, row in enumerate(rows):
+                name = (row.get('channel') or row.get('name') or '').strip()
+                address = logger.parse_int_text(row.get('can_id') or row.get('can_id_hex'))
+                length = int(float(row.get('length_bits') or row.get('bit_length') or 0))
+                if not name or address is None or length <= 0:
+                    continue
+                items.append({'row_id': i, 'channel': name, 'name': row.get('display_name') or name,
+                              'can_id': f'0x{address:03X}', 'extended': logger.parse_bool_text(row.get('extended'), address > 0x7ff),
+                              'start_bit': int(float(row.get('start_bit') or 0)), 'length_bits': length,
+                              'unit': row.get('unit') or '', 'byte_order': row.get('byte_order') or 'little',
+                              'signed': logger.parse_bool_text(row.get('signed'), False),
+                              'display_unit': row.get('display_unit') or CAN_UNIT_ALIASES.get(row.get('unit'), row.get('unit') or ''),
+                              'unit_options': can_unit_options(row.get('unit') or '')})
+            return content, fields, rows, items
+
+        source = path
+        original = path.read_bytes() if path.exists() else None
+        if original is None:
+            return {'path': str(path), 'rows': [], 'editable': False, 'reason': 'The configured CAN map is missing. Select an existing CSV signal map in device settings.'}, None
+        content, fields, rows, items = read(source)
+        if not items and path == logger.DEFAULT_CAN_SIGNAL_MAP.resolve():
+            source = logger.CONFIG_DIR / 'examples/motec_m1_reference.csv'
+            content, fields, rows, items = read(source)
+        revision = hashlib.sha256(str(path).encode() + b'\0' + original + b'\0' + content).hexdigest()
+        busy = capture_active()
+        snapshot = {'path': str(path), 'rows': items, 'revision': revision,
+                    'editable': bool(items) and not busy, 'recording': busy,
+                    'reason': 'Stop recording and wait for the run to finish before saving addresses.' if busy else '' if items else 'This CSV contains no channel mappings.',
+                    'message': 'Address changes apply to the next recording. Display units update immediately. No service restart is needed.'}
+        return snapshot, (path, original, fields, rows, source)
+
+    def can_mapping_snapshot(self):
+        with self.can_mapping_lock:
+            return self._can_mapping()[0]
+
+    def save_can_mapping(self, body):
+        # The same lock also guards GPIO/HTTP recording starts and flushing.
+        with logger.acquisition_lock, self.can_mapping_lock:
+            if capture_active():
+                raise RuntimeError('Stop recording and wait for the run to finish before saving addresses')
+            snapshot, storage = self._can_mapping()
+            if not snapshot['editable']:
+                raise RuntimeError(snapshot['reason'])
+            if not isinstance(body, dict) or set(body) != {'revision', 'changes'}:
+                raise ValueError('Supply the map revision and address changes')
+            if body['revision'] != snapshot['revision']:
+                raise RuntimeError('The CAN map changed since it was loaded. Reload the map before saving.')
+            changes = body['changes']
+            if not isinstance(changes, list) or not changes or len(changes) > len(snapshot['rows']):
+                raise ValueError('Select one or more channel addresses to change')
+            path, original, fields, rows, _ = storage
+            before = {item['row_id']: item for item in snapshot['rows']}
+            after = {key: dict(item) for key, item in before.items()}
+            seen, changed, unit_changed = set(), set(), set()
+            for change in changes:
+                if not isinstance(change, dict) or 'row_id' not in change or not (set(change) & {'can_id', 'display_unit'}) or set(change) - {'row_id', 'can_id', 'display_unit'}:
+                    raise ValueError('Only CAN addresses and display units can be edited here')
+                key = change['row_id']
+                if type(key) is not int or key not in before or key in seen:
+                    raise ValueError('Select each mapped channel only once')
+                seen.add(key)
+                if 'display_unit' in change:
+                    unit = change['display_unit']
+                    if not isinstance(unit, str) or unit not in before[key]['unit_options']:
+                        raise ValueError(f'{before[key]["channel"]}: choose a compatible display unit')
+                    if unit != before[key]['display_unit']:
+                        unit_changed.add(key)
+                        if 'display_unit' not in fields:
+                            fields.append('display_unit')
+                        rows[key]['display_unit'] = unit
+                if 'can_id' not in change:
+                    continue
+                value = change['can_id']
+                if not isinstance(value, str) or not re.fullmatch(r'(?:0[xX])?[0-9a-fA-F]{1,8}', value.strip()):
+                    raise ValueError('Use a hexadecimal CAN address, for example 0x118')
+                address = int(value.strip(), 16)
+                limit = 0x1fffffff if before[key]['extended'] else 0x7ff
+                if address > limit:
+                    raise ValueError(f'{before[key]["channel"]}: address must be between 0x000 and 0x{limit:X}')
+                after[key]['can_id'] = f'0x{address:03X}'
+                if after[key]['can_id'] != before[key]['can_id']:
+                    changed.add(key)
+                    rows[key]['can_id' if 'can_id' in fields else 'can_id_hex'] = after[key]['can_id']
+            for key in changed:
+                item = after[key]
+                for other_key, other in after.items():
+                    if key == other_key or (item['can_id'], item['extended']) != (other['can_id'], other['extended']):
+                        continue
+                    if before[key]['can_id'] == before[other_key]['can_id']:
+                        continue  # Existing shared-message layouts stay intact.
+                    if max(item['start_bit'], other['start_bit']) >= min(item['start_bit'] + item['length_bits'], other['start_bit'] + other['length_bits']):
+                        continue
+                    a, b = rows[key], rows[other_key]
+                    mux = ('multiplexer_start_bit', 'multiplexer_length_bits')
+                    if all(a.get(k) not in ('', None) and a.get(k) == b.get(k) for k in mux) and a.get('multiplexer_value') not in ('', None) and b.get('multiplexer_value') not in ('', None) and a['multiplexer_value'] != b['multiplexer_value']:
+                        continue
+                    raise ValueError(f'{item["channel"]} overlaps {other["channel"]} at {item["can_id"]}. Channels sharing an address must use separate bit ranges or multiplexer values.')
+            if changed or unit_changed:
+                text = io.StringIO(newline='')
+                writer = csv.DictWriter(text, fields, lineterminator='\n')
+                writer.writeheader()
+                writer.writerows(rows)
+                atomic_bytes(path.with_name(path.name + '.bak'), original)
+                atomic_bytes(path, text.getvalue().encode('utf-8'))
+                self.can_units_stamp = None
+            result = self._can_mapping()[0]
+            result.update(ok=True, changed=len(changed), units_changed=len(unit_changed), message=f'Saved {len(changed)} address change(s) and {len(unit_changed)} unit change(s). Addresses apply to the next recording; display units update now. No restart needed.' if changed or unit_changed else 'No changes to save.')
+            return result
+
+    def can_unit_preferences(self):
+        with self.can_mapping_lock:
+            try:
+                config = self._can_config()
+                if config.get('dbc') or not config.get('signal_map'):
+                    return {}
+                path = Path(config['signal_map']).expanduser().resolve()
+                fallback = logger.CONFIG_DIR / 'examples/motec_m1_reference.csv'
+                stamp = (str(path), path.stat().st_mtime_ns, path.stat().st_size,
+                         fallback.stat().st_mtime_ns if path == logger.DEFAULT_CAN_SIGNAL_MAP.resolve() and fallback.exists() else None)
+                if stamp != self.can_units_stamp:
+                    snapshot, _ = self._can_mapping()
+                    self.can_units = {(int(row['can_id'], 16), row['extended'], row['channel']): (row['unit'], row['display_unit']) for row in snapshot['rows']}
+                    self.can_units_stamp = stamp
+                return dict(self.can_units)
+            except (OSError, ValueError, TypeError):
+                return {}  # Keep live values available if a map is missing/invalid.
+
     def can_snapshot(self):
         snapshot = logger.public_can_snapshot()
+        preferences = self.can_unit_preferences()
         with self.can_scaling_lock:
             adjustments = dict(self.can_scaling)
         for row in snapshot['signals']:
             key = json.dumps([row['id'], row['extended'], row['channel']], separators=(',', ':'))
             row['key'] = key
             row['scaling'] = adjustments.get(key, {'multiplier': 1, 'divider': 1})
-            row['display_value'] = row['value'] * row['scaling']['multiplier'] / row['scaling']['divider']
+            source, target = preferences.get((int(row['id'], 16), row['extended'], row['channel']), (row['unit'], row['unit']))
+            row['display_unit'] = target if source == row['unit'] and target in can_unit_options(source) else row['unit']
+            row['display_value'] = convert_can_unit(row['value'], row['unit'], row['display_unit']) * row['scaling']['multiplier'] / row['scaling']['divider']
         return snapshot
 
     def save_can_scaling(self, body):
@@ -146,7 +471,8 @@ class PanelService:
                 updated[key] = adjustment
             atomic_json(self.root / 'can_scaling.json', updated)
             self.can_scaling = updated
-        return {'ok': True, 'key': key, 'scaling': adjustment}
+        updated = next(row for row in self.can_snapshot()['signals'] if row['key'] == key)
+        return {'ok': True, 'key': key, 'scaling': adjustment, 'signal': updated}
 
     def storage_snapshot(self):
         # Cache filesystem queries independently of the acquisition state lock.
@@ -172,6 +498,9 @@ class PanelService:
             raise ValueError('Web runtime data must be outside application source; use --data-dir')
         self.root.mkdir(parents=True, exist_ok=True)
         self.can_scaling_lock = threading.Lock()
+        self.can_mapping_lock = threading.RLock()
+        self.can_units_stamp = None
+        self.can_units = {}
         self.can_scaling = {}
         try:
             saved = json.loads((self.root / 'can_scaling.json').read_text())
@@ -196,6 +525,10 @@ class PanelService:
         self.storage_cache = None
         self.storage_checked = 0
         self.storage_lock = threading.Lock()
+        self.timeline_lock = threading.Lock()
+        self.recovery_lock = threading.Lock()
+        self.timeline_cache = {}
+        self.archives = archive_jobs.ArchiveJobs(self.root)
         self.jobs = {}
         self.process = None
         self.running = None
@@ -214,38 +547,67 @@ class PanelService:
         self.thread = threading.Thread(target=self._loop, name='analysis-scheduler', daemon=True)
         self.thread.start()
 
-    def catalog(self):
+    def catalog(self, recoverable=None):
         roots = [*logger.log_archive_roots(), ('imported', self.imports)]
         files, groups = {}, {}
         seen = set()
         for origin, root in roots:
-            for path in safe_files(root):
-                if path in seen or path.suffix.lower() not in ALLOWED_INPUTS:
+            staged = []
+            for path in safe_files(root, staged if origin != 'imported' else None):
+                if (path.is_relative_to(self.archives.root) or path in seen
+                        or path.suffix.lower() not in ALLOWED_INPUTS
+                        or path.name.lower() == 'vn300_logger_status.json'):
                     continue
                 seen.add(path)
-                item = input_info(path, origin)
+                try:
+                    item = input_info(path, origin)
+                    info = path.stat()
+                except FileNotFoundError:
+                    continue  # A run can finish and rename its files during a refresh.
                 files[item['id']] = (path, item)
                 # New run identities and legacy timestamp identities are both supported.
-                match = re.match(r'^(VN300_\d{4}-\d{2}-\d{2}_(?:RUN\d+|\d{2}-\d{2}-\d{2}))(?:_|\.)', path.name)
-                stem = match.group(1) if match else re.sub(r'_(BINARY|VNINS|VNIMU|STEERING|MASS_FLOW|MOTEC_RAW_CAN|MOTEC_CHANNELS|session_metadata)$', '', path.stem)
+                stem = session_file_stem(path)
                 if path.name.startswith(('VN300_run_metadata', 'VN300_dashboard_timing')) or path.suffix.lower() in ('.tir', '.dbc'):
                     continue
                 sid = file_id(path.parent / stem)
                 group = groups.setdefault(sid, {'id': sid, 'name': stem, 'origin': origin, 'folder': str(path.parent), 'files': [], 'metadata': {}, 'modified': 0})
                 group['files'].append(item)
-                group['modified'] = max(group['modified'], path.stat().st_mtime)
-                if path.name.endswith('_session_metadata.json') and path.stat().st_size <= 1024 * 1024:
+                group['modified'] = max(group['modified'], info.st_mtime)
+                if path.name.endswith('_session_metadata.json') and info.st_size <= 1024 * 1024:
                     try:
-                        metadata = json.loads(path.read_text())
-                        if not isinstance(metadata, dict):
-                            raise ValueError('Metadata must be an object')
-                        group['metadata'] = metadata
+                        group['metadata'] = read_session_metadata(path)
                     except (OSError, ValueError):
                         group['metadata_error'] = 'Session metadata could not be read'
+            for spool in staged:
+                try:
+                    destination, started, metadata = capture_info(spool)
+                    modified = spool.stat().st_mtime
+                except (OSError, ValueError, TypeError):
+                    continue
+                sid = file_id(destination.parent / destination.stem)
+                group = groups.setdefault(sid, {'id': sid, 'name': destination.stem, 'origin': origin,
+                                                'folder': str(destination.parent), 'files': [], 'metadata': {},
+                                                'modified': modified})
+                if not group['metadata']:
+                    group['metadata'] = {'run_metadata': metadata, 'start_time_local': started.isoformat(),
+                                         'clean_stop': False, 'log_format': 'MoTeC LD'}
+                if recoverable is not None and not destination.exists():
+                    recoverable.setdefault(sid, []).append(spool)
+                group['recovery_available'] = not destination.exists()
         sessions = sorted(groups.values(), key=lambda s: s['modified'], reverse=True)
         for session in sessions:
             session['analyzable'] = any(telemetry_input(f) for f in session['files'])
-            session['active'] = capture_active() and (session['name'] == logger.latest_packet.get('session') or (not logger.latest_packet.get('session') and session['folder'] == str(logger.active_log_dir)))
+            session['active'] = capture_active() and session['folder'] == str(logger.active_log_dir) and (
+                session['name'] == logger.latest_packet.get('session') or not logger.latest_packet.get('session'))
+            ld_files = [f for f in session['files'] if f.get('readable_ld')]
+            session['primary_log'] = next((f for f in ld_files if f['name'].lower() == session['name'].lower() + '.ld'),
+                                          ld_files[0] if ld_files else None)
+            session['has_timeline'] = bool(ld_files or any(f['name'].lower().endswith('.csv') for f in session['files']))
+            session['recovery_available'] = bool(session.get('recovery_available') and not session['active'])
+            session['legacy_convertible'] = (not session['active'] and not ld_files and not session['recovery_available']
+                                             and any(f.get('legacy_samples') for f in session['files'])
+                                             and not any(f['name'].lower() == session['name'].lower() + '.ld'
+                                                         for f in session['files']))
         with self.lock:
             complete_directories = [path.parent / 'out' for path, job in self.jobs.values() if job['state'] == 'complete']
         for directory in complete_directories:
@@ -255,11 +617,37 @@ class PanelService:
                     files[fid] = (path, input_info(path, 'result', f'{directory.parent.name[:8]} / {path.name}'))
         return sessions, files
 
+    def recover_run(self, sid):
+        def check_idle():
+            if capture_active():
+                raise RuntimeError('Recording takes priority. Recover the run between recordings.')
+
+        check_idle()
+        if not self.recovery_lock.acquire(blocking=False):
+            raise RuntimeError('Another run is being recovered')
+        try:
+            staged = {}
+            sessions, _ = self.catalog(staged)
+            session = next((s for s in sessions if s['id'] == sid and s['recovery_available']), None)
+            if session is None or len(staged.get(sid, [])) != 1:
+                raise ValueError('A unique interrupted capture is unavailable for this session')
+            spool, = staged[sid]
+            path, recovery = recover_capture(spool, check_idle)
+            metadata = {**session['metadata'], 'clean_stop': False, 'ld_path': str(path), 'recovery': recovery}
+            metadata_path = path.with_name(path.stem + '_session_metadata.json')
+            try:
+                logger.write_session_metadata(metadata_path, metadata)
+            except OSError:
+                logging.exception('Recovered LD saved, but recovery metadata could not be written')
+            return {'ok': True, 'name': path.name, **recovery}
+        finally:
+            self.recovery_lock.release()
+
     def public_jobs(self):
         with self.lock:
             result = []
             for path, job in self.jobs.values():
-                public = {k: v for k, v in job.items() if k not in ('argv', 'metadata_rows')}
+                public = {k: v for k, v in job.items() if k not in ('argv', 'metadata_rows', 'migration_runs', 'signal_map')}
                 public['files'] = [{'name': str(p.relative_to(path.parent / 'out')), 'url': f'/api/results/{job["id"]}/{p.relative_to(path.parent / "out").as_posix()}'} for p in safe_files(path.parent / 'out')]
                 log = path.parent / 'worker.log'
                 if log.exists():
@@ -268,6 +656,80 @@ class PanelService:
                         public['log'] = stream.read().decode('utf-8', errors='replace')
                 result.append(public)
             return sorted(result, key=lambda j: j['created'], reverse=True)
+
+    def submit_legacy_conversion(self):
+        sessions, _ = self.catalog()
+        runs = [{'name': s['name'], 'folder': s['folder'], 'metadata': s['metadata'],
+                 'files': [f['name'] for f in s['files'] if f.get('legacy_samples')]}
+                for s in sessions if s['legacy_convertible']]
+        if not runs:
+            raise ValueError('No legacy CSV runs are available for conversion')
+        with self.lock:
+            pending = [j for _, j in self.jobs.values() if j['state'] in ('queued', 'running', 'paused')]
+            existing = next((j for j in pending if j['command'] == 'legacy-ld'), None)
+            if existing:
+                return {'ok': True, 'id': existing['id'], 'state': existing['state']}
+            if len(pending) >= 20:
+                raise ValueError('Analysis queue is full (20 jobs)')
+            jid = uuid.uuid4().hex
+            directory = self.results / 'legacy-ld' / jid
+            directory.mkdir(parents=True)
+            can_map = (logger.web_effective_can_config or {}).get('signal_map') or logger.DEFAULT_CAN_SIGNAL_MAP
+            job = {'id': jid, 'command': 'legacy-ld', 'sessions': [], 'inputs': [], 'params': {},
+                   'migration_runs': runs, 'signal_map': str(can_map), 'created': time.time(), 'state': 'queued',
+                   'progress': 'Waiting for recording to stop' if capture_active() else 'Queued'}
+            path = directory / 'job.json'
+            atomic_json(path, job)
+            self.jobs[jid] = (path, job)
+        return {'ok': True, 'id': jid, 'state': 'queued'}
+
+    def legacy_conversion_status(self):
+        with self.lock:
+            latest = max((item for item in self.jobs.values() if item[1]['command'] == 'legacy-ld'),
+                         key=lambda item: item[1]['created'], default=None)
+            if latest is None:
+                return {'job': None}
+            path, job = latest
+            status = {key: job[key] for key in ('id', 'state', 'progress')}
+        progress = path.parent / 'worker.log'
+        try:
+            with progress.open('rb') as stream:
+                stream.seek(max(0, progress.stat().st_size - 4096))
+                lines = stream.read().decode('utf-8', errors='replace').splitlines()
+                if lines:
+                    status['detail'] = lines[-1].strip()
+                    status['run'] = next((line for line in reversed(lines) if line.startswith('RUN ')), '')
+        except FileNotFoundError:
+            pass
+        report = path.parent / 'out' / 'migration_report.json'
+        if job['state'] in ('complete', 'error') and report.is_file():
+            result = json.loads(report.read_text())
+            status['summary'] = result['summary']
+            status['failures'] = [r for r in result['runs'] if r['state'] == 'failed'][:8]
+        return {'job': status}
+
+    def timeline_sources(self, sid):
+        self.check_timeline_idle()
+        sessions, files = self.catalog()
+        session = next((s for s in sessions if s['id'] == sid), None)
+        if session is None:
+            raise ValueError('Session is unavailable')
+        primary = session['primary_log']
+        paths = [files[primary['id']][0]] if primary else [files[f['id']][0] for f in session['files']
+                                                         if Path(f['name']).suffix.lower() in ('.csv', '.ld')]
+        fingerprint = tuple((str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in paths)
+        cached = self.timeline_cache.get(sid)
+        if cached is None or cached[0] != fingerprint:
+            data = timeline.manifest(paths, self.check_timeline_idle)
+            if len(self.timeline_cache) >= 8:
+                self.timeline_cache.pop(next(iter(self.timeline_cache)))
+            self.timeline_cache[sid] = (fingerprint, data)
+        return session, paths, self.timeline_cache[sid][1]
+
+    @staticmethod
+    def check_timeline_idle():
+        if capture_active():
+            raise RuntimeError('Stop recording and wait for flushing before opening or exporting a saved timeline')
 
     def submit(self, body):
         if not isinstance(body, dict):
@@ -292,10 +754,11 @@ class PanelService:
         argv = [command]
         if command in ('laps', 'gg'):
             if not source or any(not s['analyzable'] for s in source):
-                raise ValueError('Select sessions containing BINARY or VNINS CSV files')
+                raise ValueError('Select sessions with VN300 position and velocity channels')
             for session in source:
-                # BINARY preference is retained by analysis.expand_input_paths.
-                argv.extend(str(files[f['id']][0]) for f in session['files'] if telemetry_input(f))
+                primary = session['primary_log']
+                inputs = [primary] if primary and telemetry_input(primary) else session['files']
+                argv.extend(str(files[f['id']][0]) for f in inputs if telemetry_input(f))
         params = body.get('params', {})
         if not isinstance(params, dict) or set(params) - {f['name'] for f in spec['fields']}:
             raise ValueError('Unknown analysis parameter')
@@ -360,6 +823,10 @@ class PanelService:
 
     def pause_for_capture(self):
         # Called under logger.acquisition_lock for HTTP, GPIO, and auto-start.
+        self.archives.pause_for_capture()
+        self.pause_analysis('Paused for recording')
+
+    def pause_analysis(self, reason):
         with self.lock:
             if self.process and self.process.poll() is None and self.running:
                 path, job = self.jobs[self.running]
@@ -372,7 +839,7 @@ class PanelService:
                             return
                     except ProcessLookupError:
                         return
-                    job.update(state='paused', progress='Paused for recording')
+                    job.update(state='paused', progress=reason)
                     try:
                         atomic_json(path, job)
                     except OSError:
@@ -394,7 +861,11 @@ class PanelService:
 
     def step(self):
         with logger.acquisition_lock, self.lock:
-            busy = capture_active()
+            capture = capture_active()
+            if self.archives.busy and not capture:
+                self.pause_analysis('Paused for ZIP preparation')
+            self.archives.step(capture)
+            busy = capture or self.archives.busy
             if self.process:
                 path, job = self.jobs[self.running]
                 code = self.process.poll()
@@ -406,7 +877,7 @@ class PanelService:
                     self.output.close()
                     self.process = self.running = self.output = None
                 elif busy:
-                    self.pause_for_capture()
+                    self.pause_analysis('Paused for recording' if capture else 'Paused for ZIP preparation')
                 elif job['state'] == 'paused':
                     os.killpg(self.process.pid, signal.SIGCONT)
                     job.update(state='running', progress='Resumed; computing')
@@ -417,8 +888,9 @@ class PanelService:
                 if job['state'] != 'queued':
                     continue
                 if busy:
-                    if job['progress'] != 'Waiting for recording to stop':
-                        job['progress'] = 'Waiting for recording to stop'
+                    waiting = 'Waiting for recording to stop' if capture else 'Waiting for ZIP preparation'
+                    if job['progress'] != waiting:
+                        job['progress'] = waiting
                         atomic_json(path, job)
                     continue
                 env = dict(os.environ, OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', MPLCONFIGDIR=str(self.root / 'matplotlib'))
@@ -446,6 +918,7 @@ class PanelService:
         self.stopped.set()
         self.thread.join(timeout=2)
         with self.lock:
+            self.archives.close()
             if self.running:
                 jid = self.running
                 self.cancel(jid)
@@ -457,6 +930,10 @@ class PanelService:
 def run_analysis_worker(manifest):
     os.nice(10)
     job = json.loads(Path(manifest).read_text())
+    if job['command'] == 'legacy-ld':
+        signal_map = logger.load_can_signal_map(Path(job['signal_map']))
+        legacy_ld.migrate_runs(job['migration_runs'], signal_map, Path(manifest).parent / 'out' / 'migration_report.json')
+        return
     argv = list(job['argv'])
     print('Loading inputs for', job['command'], flush=True)
     if job['command'] in ('laps', 'gg') and job['metadata_rows'] and '--metadata' not in argv:
@@ -506,61 +983,33 @@ class DashboardHandler(BaseHTTPRequestHandler):
             raise ValueError("Expected a JSON object")
         return result
 
-    def download_logs(self):
-        if capture_active():
-            raise RuntimeError("Stop recording before preparing log archives")
-        if not logger.archive_lock.acquire(blocking=False):
-            self.send_json({"ok": False, "error": "A log download is already being prepared."}, status=429)
-            return
-        try:
-            temp_directory = tempfile.gettempdir()
-            with tempfile.TemporaryFile(dir=temp_directory) as archive:
-                count = logger.write_log_archive(logger.SpaceCheckedArchive(archive, temp_directory))
-                imported = list(safe_files(self.panel.imports))
-                if imported:
-                    with zipfile.ZipFile(logger.SpaceCheckedArchive(archive, temp_directory), 'a' if count else 'w', zipfile.ZIP_DEFLATED) as bundle:
-                        for path in imported:
-                            bundle.write(path, 'imported/' + path.relative_to(self.panel.imports).as_posix())
-                            count += 1
-                if not count:
-                    self.send_json({"ok": False, "error": "No logs are available."}, status=404)
-                    return
-                size = archive.tell()
-                archive.seek(0)
-                filename = f"vn300_logs_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
-                self.send_response(200)
-                self.send_header("Content-Type", "application/zip")
-                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-                self.send_header("Content-Length", str(size))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                shutil.copyfileobj(archive, self.wfile, length=1024 * 1024)
-        except OSError as exc:
-            logging.warning("Could not download logs: %s", exc)
-            try:
-                self.send_json({"ok": False, "error": "Could not create log archive; check available temporary storage."}, status=507)
-            except (OSError, ValueError):
-                pass
-        finally:
-            logger.archive_lock.release()
+    def redirect_download(self, session=None):
+        target = '/sessions?download_all=1' if session is None else '/sessions?download_session=' + session
+        self.send_response(303)
+        self.send_header('Location', target)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
 
     def legacy_GET(self):
         if self.path == "/api/download_logs":
-            self.download_logs()
+            self.redirect_download()
             return
         path = urlsplit(self.path).path
         assets = {
             "/": ("index.html", "text/html; charset=utf-8"),
             "/index.html": ("index.html", "text/html; charset=utf-8"),
-            **{route: ("index.html", "text/html; charset=utf-8") for route in ("/track", "/live", "/sensors", "/sessions", "/analysis", "/models", "/setup", "/help")},
+            **{route: ("index.html", "text/html; charset=utf-8") for route in ("/track", "/live", "/sensors", "/sessions", "/timeline", "/analysis", "/models", "/setup")},
             "/report.css": ("report.css", "text/css; charset=utf-8"),
             "/gates.js": ("gates.js", "text/javascript; charset=utf-8"),
             "/sensors.js": ("sensors.js", "text/javascript; charset=utf-8"),
             "/trace.js": ("trace.js", "text/javascript; charset=utf-8"),
+            "/timeline.js": ("timeline.js", "text/javascript; charset=utf-8"),
+            "/downloads.js": ("downloads.js", "text/javascript; charset=utf-8"),
             "/app.js": ("app.js", "text/javascript; charset=utf-8"),
             "/style.css": ("style.css", "text/css; charset=utf-8"),
         }
-        for name in ("team-logo.png", "team-car.jpg", "ou-map.jpg", "riverwind-map.jpg", "map-areas.json"):
+        for name in ("team-logo.png", "team-car.jpg", "duck-pond-map.jpg", "ou-map.jpg", "riverwind-map.jpg", "map-areas.json"):
             assets["/assets/" + name] = ("assets/" + name, mimetypes.guess_type(name)[0])
         for name in ("airspeed_calibration.example.json", "steering_calibration.example.json", "can_profile.example.json", "motec_can_signal_map_template.csv", "motec_m1_reference.csv"):
             assets["/examples/" + name] = ("../config/examples/" + name, mimetypes.guess_type(name)[0] or "application/json")
@@ -587,20 +1036,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if self.path.startswith("/api/latest"):
+            now = time.monotonic()
             with logger.state_lock:
                 age_s = None
                 if logger.latest_packet.get("updated_monotonic") is not None:
-                    age_s = time.monotonic() - logger.latest_packet["updated_monotonic"]
+                    age_s = max(0.0, now - logger.latest_packet["updated_monotonic"])
                 live_capture_age_s = None
                 if logger.latest_packet.get("live_capture_monotonic") is not None:
-                    live_capture_age_s = time.monotonic() - logger.latest_packet["live_capture_monotonic"]
+                    live_capture_age_s = max(0.0, now - logger.latest_packet["live_capture_monotonic"])
                 payload = {k: v for k, v in logger.latest_packet.items() if k not in ("updated_monotonic", "live_capture_monotonic")}
                 if isinstance(payload.get("can"), dict):
                     payload["can"] = {k: v for k, v in payload["can"].items() if k != "_last_monotonic"}
+                    last_can = logger.latest_packet['can'].get('_last_monotonic')
+                    payload['can']['last_age_s'] = None if last_can is None else max(0.0, now - last_can)
                 payload["age_s"] = age_s
                 payload["live_capture_age_s"] = live_capture_age_s
             payload["setup_streaming"] = logger.setup_stream_requested.is_set()
             payload["logging_requested"] = logger.logging_requested.is_set()
+            payload['recording_busy'] = logger.recording_busy.is_set()
             payload["steering"] = logger.steering_reader.snapshot() if logger.steering_reader else {"enabled": False, "status": "disabled"}
             payload["airspeed"] = payload["steering"].get("airspeed") or {"enabled": False, "status": "disabled"}
             payload["mass_flow"] = logger.mass_flow_reader.snapshot() if logger.mass_flow_reader else {"enabled": False, "status": "disabled"}
@@ -608,6 +1061,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             payload["run_metadata"] = logger.public_run_metadata_snapshot()
             cpu_temp_c = logger.cpu_temperature_c()
             payload["web_only"] = logger.web_effective_settings.get("web_only", False)
+            rpm = logger.engine_rpm_logging
+            payload['readiness'] = run_readiness(payload, self.panel.storage_snapshot()['logs'],
+                                                 rpm.readiness(now) if rpm else None,
+                                                 bool((logger.web_effective_can_config or {}).get('enabled')))
             payload["cpu_temp_c"] = cpu_temp_c
             payload["cpu_temp_f"] = None if cpu_temp_c is None else cpu_temp_c * 9.0 / 5.0 + 32.0
             self.send_json(payload)
@@ -722,33 +1179,141 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if content_type == 'text/html':
             self.send_header('Content-Security-Policy', "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:")
         if download:
-            name = re.sub(r'[^A-Za-z0-9_.-]', '_', filename or path.name)
+            name = attachment_name(filename or path.name)
             self.send_header('Content-Disposition', f'attachment; filename="{name}"')
         self.end_headers()
         with path.open('rb') as stream:
             shutil.copyfileobj(stream, self.wfile)
 
-    def zip_session(self, session, files):
+    def prepare_archive(self, body):
         if capture_active():
-            raise RuntimeError('Session archive downloads wait until recording has stopped')
-        with tempfile.NamedTemporaryFile(suffix='.zip', dir=self.panel.root) as temporary:
-            with zipfile.ZipFile(logger.SpaceCheckedArchive(temporary, self.panel.root), 'w', zipfile.ZIP_DEFLATED) as archive:
-                paths = [files[f['id']][0] for f in session['files']]
-                for name in ('VN300_run_metadata.csv', 'VN300_dashboard_timing_config.csv'):
-                    path = Path(session['folder']) / name
-                    if path.is_file() and not path.is_symlink():
-                        paths.append(path)
-                for path in paths:
-                    archive.write(path, path.name)
-            temporary.flush()
-            self.send_file(Path(temporary.name), True, session['name'] + '.zip')
+            raise RuntimeError('Stop recording and wait for flushing before preparing a ZIP')
+        entries, seen = [], set()
+
+        def add(path, name):
+            if capture_active():
+                raise RuntimeError('ZIP preparation interrupted because recording started; retry between runs')
+            if path in seen:
+                return
+            if len(entries) >= archive_jobs.MAX_FILES:
+                raise ValueError('ZIP contains more than 10,000 files; download fewer sessions')
+            seen.add(path)
+            if path.suffix.lower() == '.ld':
+                name = Path(name).with_name(ld_download_name(path)).as_posix()
+            entries.append(archive_jobs.snapshot(path, name))
+
+        sid, all_logs = body.get('session'), body.get('all') is True
+        ld_only = body.get('ld_only') is True
+        if (all_logs and sid) or (not all_logs and (ld_only or not isinstance(sid, str))):
+            raise ValueError('Select one session or all logs')
+        if all_logs:
+            for origin, root in [*logger.log_archive_roots(), ('imported', self.panel.imports)]:
+                for path in safe_files(root):
+                    if path.is_relative_to(self.panel.archives.root) or (ld_only and path.suffix.lower() != '.ld'):
+                        continue
+                    name = path.name if ld_only else origin + '/' + path.relative_to(root).as_posix()
+                    add(path, name)
+            if ld_only and not entries:
+                raise ValueError('No .ld files are available to download.')
+            if ld_only:
+                entries.sort(key=lambda entry: (entry['name'].casefold(), entry['path']))
+            label = ('vn300_ld_' if ld_only else 'vn300_logs_') + dt.datetime.now().strftime('%Y%m%d_%H%M%S')
+        else:
+            sessions, files = self.panel.catalog()
+            session = next((s for s in sessions if s['id'] == sid), None)
+            if session is None:
+                raise ValueError('Session is unavailable')
+            for item in session['files']:
+                add(files[item['id']][0], item['name'])
+            for name in ('VN300_run_metadata.csv', 'VN300_dashboard_timing_config.csv'):
+                path = Path(session['folder']) / name
+                if path.is_file() and not path.is_symlink():
+                    add(path, name)
+            label = session['name']
+        # Reserve individual download names before assigning numbers to duplicates.
+        reserved_names = {entry['name'].casefold() for entry in entries}
+        next_suffix = {}
+        for entry in entries:
+            desired = Path(entry['name'])
+            if desired.suffix.lower() != '.ld':
+                continue
+            key = entry['name'].casefold()
+            counter = next_suffix.get(key)
+            if counter is None:
+                next_suffix[key] = 2
+                continue
+            while True:
+                alias = desired.with_name(f'{desired.stem[:230]}__{counter}{desired.suffix}').as_posix()
+                if alias.casefold() not in reserved_names:
+                    break
+                counter += 1
+            entry['name'] = alias
+            reserved_names.add(alias.casefold())
+            next_suffix[key] = counter + 1
+        with logger.acquisition_lock:
+            if capture_active():
+                raise RuntimeError('Stop recording before preparing a ZIP')
+            result = self.panel.archives.submit(label, entries)
+        self.send_json(result, 200 if result['state'] == 'complete' else 202)
+
+    def download_archive(self, jid):
+        if capture_active():
+            raise RuntimeError('ZIP downloads wait until recording has stopped')
+        with self.panel.archives.download(jid) as (path, job):
+            size, start, end = path.stat().st_size, 0, path.stat().st_size - 1
+            etag = '"' + jid + '"'
+            requested = self.headers.get('Range')
+            partial = bool(requested and self.headers.get('If-Range', etag) == etag)
+            if partial:
+                match = re.fullmatch(r'bytes=(\d*)-(\d*)', requested)
+                if match and any(match.groups()):
+                    first, last = match.groups()
+                    if first:
+                        start = int(first)
+                        end = min(int(last), size - 1) if last else size - 1
+                    else:
+                        start = max(0, size - int(last))
+                else:
+                    start = size
+                if start >= size or end < start:
+                    self.send_response(416)
+                    self.send_header('Content-Range', f'bytes */{size}')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+            name = re.sub(r'[^A-Za-z0-9_.-]', '_', job['filename'])
+            # Transfer the finished disk file in fixed chunks; never read it into RAM.
+            with path.open('rb') as stream:
+                self.send_response(206 if partial else 200)
+                self.send_header('Content-Type', 'application/zip')
+                self.send_header('Content-Disposition', f'attachment; filename="{name}"')
+                self.send_header('Accept-Ranges', 'bytes')
+                self.send_header('ETag', etag)
+                self.send_header('Content-Length', str(end - start + 1))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                if partial:
+                    self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+                self.end_headers()
+                stream.seek(start)
+                remaining = end - start + 1
+                self.connection.settimeout(30)
+                try:
+                    while remaining:
+                        chunk = stream.read(min(archive_jobs.CHUNK_BYTES, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                except OSError as exc:
+                    logging.warning('ZIP transfer interrupted; cached archive is retained: %s', exc)
 
     def import_logs(self):
         if capture_active():
             raise RuntimeError('Stop recording before importing files')
         name = parse_qs(urlsplit(self.path).query).get('name', [''])[0]
         if not name or Path(name).name != name or '\\' in name or Path(name).suffix.lower() not in ALLOWED_INPUTS | {'.zip'}:
-            raise ValueError('Import a ZIP, CSV, BIN, JSON, TIR, or DBC file with a plain filename')
+            raise ValueError('Import a supported file with a plain filename (ZIP, LD, LDX, BLF, CSV, BIN, JSON, TIR, DBC)')
         length = int(self.headers.get('Content-Length', '0'))
         if length <= 0 or length > MAX_UPLOAD:
             raise ValueError('Import must be between 1 byte and 256 MiB')
@@ -804,7 +1369,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         for action in parser._actions:
             if action.dest in ('help', 'config', 'web_only', 'data_dir', 'shutdown_command', 'auto_start'):
                 continue
-            fields.append({'name': action.dest, 'type': 'bool' if isinstance(action, argparse._StoreTrueAction) else 'number' if action.type in (int, float) else 'text',
+            fields.append({'name': action.dest, 'type': 'bool' if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction, argparse.BooleanOptionalAction)) else 'number' if action.type in (int, float) else 'text',
                            'integer': action.type is int, 'choices': action.choices, 'default': str(action.default) if isinstance(action.default, Path) else action.default,
                            'help': action.help or ''})
         path = logger.web_settings_path
@@ -839,6 +1404,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if value <= 0 or not math.isfinite(value):
                 raise ValueError(name + ' must be positive and finite')
         logger.validate_mass_flow_settings(args.mass_flow_i2c_bus, args.mass_flow_sample_hz)
+        logger.validate_rpm_auto_logging(args.can_auto_log_rpm, args.can_auto_log_stop_delay)
         if not 1 <= args.dashboard_port <= 65535 or not 0 <= args.can_bitrate <= 10000000:
             raise ValueError('Invalid dashboard port or CAN bitrate')
         if args.port and args.steering_port and args.port == args.steering_port:
@@ -862,6 +1428,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path == '/api/sessions':
             sessions, files = self.panel.catalog()
             self.send_json({'sessions': sessions, 'inputs': [item for _, item in files.values()]})
+        elif re.fullmatch(r'/api/sessions/[a-f0-9]{24}/timeline(?:/export)?', path):
+            self.saved_timeline(path)
+        elif re.fullmatch(r'/api/archives/[a-f0-9]{32}(?:/download)?', path):
+            jid = path.split('/')[3]
+            if path.endswith('/download'):
+                self.download_archive(jid)
+            else:
+                self.send_json(self.panel.archives.public(jid))
         elif path.startswith('/api/files/'):
             sessions, files = self.panel.catalog()
             fid = path.split('/')[-1]
@@ -870,14 +1444,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if fid not in files:
                 self.send_error(404)
             else:
-                self.send_file(files[fid][0], True)
+                source = files[fid][0]
+                self.send_file(source, True, ld_download_name(source))
         elif path.startswith('/api/sessions/') and path.endswith('/download'):
             sessions, files = self.panel.catalog()
             session = next((s for s in sessions if s['id'] == path.split('/')[3]), None)
             if session is None:
                 self.send_error(404)
             else:
-                self.zip_session(session, files)
+                self.redirect_download(session['id'])
         elif path == '/api/input_path':
             _, files = self.panel.catalog()
             fid = parse_qs(urlsplit(self.path).query).get('id', [''])[0]
@@ -900,6 +1475,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_file(matches[relative], 'download' in parse_qs(urlsplit(self.path).query))
         elif path == '/api/settings':
             self.send_json(self.settings_snapshot())
+        elif path == '/api/can_mapping':
+            self.send_json(self.panel.can_mapping_snapshot())
+        elif path == '/api/can_mapping/download':
+            with self.panel.can_mapping_lock:
+                snapshot, storage = self.panel._can_mapping()
+                if storage is None:
+                    raise RuntimeError(snapshot['reason'])
+                self.send_file(storage[-1], True, 'motec_can_signal_map.csv')
         elif path == '/api/airspeed_calibration':
             effective = logger.web_effective_settings.get('airspeed_calibration')
             path = Path(effective) if effective else logger.CONFIG_DIR / 'airspeed_calibration.json'
@@ -922,6 +1505,46 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def saved_timeline(self, path):
+        if not self.panel.timeline_lock.acquire(blocking=False):
+            raise RuntimeError('Another timeline is loading; retry when it finishes')
+        try:
+            session, paths, info = self.panel.timeline_sources(path.split('/')[3])
+            query = parse_qs(urlsplit(self.path).query)
+            selected = query.get('channel', [])
+            export = path.endswith('/export')
+            if export and query.get('all') == ['1']:
+                selected = [c['id'] for c in info['channels']]
+            if not selected and not path.endswith('/export'):
+                self.send_json(dict(info, session={'id': session['id'], 'name': session['name']}))
+                return
+            channels = {c['id']: c for c in info['channels']}
+            if any(key not in channels for key in selected):
+                raise ValueError('Selected channel is unavailable')
+            start = float(query.get('start', [info['start_s']])[0])
+            end = float(query.get('end', [info['end_s']])[0])
+            gap = float(query.get('gap', [0.25])[0])
+            hz = float(query.get('hz', [50])[0])
+            if export and (not math.isfinite(hz) or not 1 <= hz <= 200 or
+                           not math.isfinite(end - start) or (end - start) * hz >= 100_000):
+                raise ValueError('Export rate must be 1–200 Hz and the window must fit 100,000 rows')
+            if export and (math.floor((end - start) * hz + 1e-9) + 1) * len(selected) > 2_000_000:
+                raise ValueError('Export exceeds two million channel values; reduce rate, window or channel count')
+            series = timeline.read_series(paths, selected, start, end, gap,
+                                          self.panel.check_timeline_idle, buckets=None if export else 600,
+                                          channel_limit=timeline.MAX_CHANNELS if export else 12)
+            if export:
+                with tempfile.NamedTemporaryFile(mode='w+', suffix='.csv', encoding='utf-8', newline='', dir=self.panel.root) as stream:
+                    timeline.write_aligned(stream, [channels[key] for key in selected], series, start, end,
+                                           hz, gap, self.panel.check_timeline_idle)
+                    stream.flush()
+                    self.send_file(Path(stream.name), True, session['name'] + '_ALIGNED.csv')
+            else:
+                self.send_json({'start_s': start, 'end_s': end, 'gap_s': gap, 'series': series,
+                                'display': 'Display reduced to first/last and extrema per time bin; export uses original samples.'})
+        finally:
+            self.panel.timeline_lock.release()
+
     def do_GET(self):
         try:
             if not self.panel_GET(urlsplit(self.path).path):
@@ -939,10 +1562,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             path = urlsplit(self.path).path
-            if path == '/api/import':
+            if path == '/api/archives':
+                self.prepare_archive(self.read_json_body())
+            elif re.fullmatch(r'/api/archives/[a-f0-9]{32}/cancel', path):
+                self.send_json(self.panel.archives.cancel(path.split('/')[3]))
+            elif path == '/api/import':
                 self.import_logs()
+            elif re.fullmatch(r'/api/sessions/[a-f0-9]{24}/recover', path):
+                self.read_json_body()
+                self.send_json(self.panel.recover_run(path.split('/')[3]))
             elif path == '/api/can_scaling':
                 self.send_json(self.panel.save_can_scaling(self.read_json_body()))
+            elif path == '/api/can_mapping':
+                self.send_json(self.panel.save_can_mapping(self.read_json_body()))
             elif path == '/api/jobs':
                 self.send_json(self.panel.submit(self.read_json_body()), 202)
             elif path.startswith('/api/jobs/') and path.endswith('/cancel'):

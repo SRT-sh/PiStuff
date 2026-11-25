@@ -11,6 +11,7 @@ const polling = script.slice(script.indexOf('let logControlBusy='), script.index
 
 async function checkPolling() {
   let now = 0, requests = 0, pending;
+  let sharedWarning;
   const timers = new Map(), elements = new Map();
   let nextTimer = 0;
   const context = vm.createContext({
@@ -31,6 +32,7 @@ async function checkPolling() {
     },
     fmt: value => String(value), timeFmt: () => '--', deltaFmt: () => '--',
     drawTrack: () => {}, steeringCalibrationLoaded: true,
+    updateSharedState: data => {sharedWarning = data.warning;},
   });
   vm.runInContext(polling, context);
   const run = context.tick();
@@ -45,13 +47,16 @@ async function checkPolling() {
   now = 750;
   assert.equal(requests, 1);
   assert.equal(timers.size, 1);
-  resolveBody({fields: {}, timing: {}, status: 'logging', logging_requested: true, live_capture_age_s: 0.03});
+  resolveBody({fields: {}, timing: {}, status: 'logging', logging_requested: true, live_capture_age_s: 0.03,
+    warning: 'Logging to pi local fallback, not flash drive'});
   await run;
   assert.equal(elements.get('status').textContent, 'logging');
   assert.equal(elements.get('logControl').textContent, 'Stop Log');
   assert.equal(elements.get('streamAge').textContent, '0.03');
   assert.equal(elements.get('streamQueue').textContent, '0');
-  assert.match(elements.get('streamErrors').textContent, /CRC 0 · gaps 0 · full 0/);
+  assert.match(elements.get('streamErrors').textContent, /CRC 0 · gaps 0 · reconnects 0/);
+  assert.equal(sharedWarning, null);
+  assert.equal(elements.get('trackHealth').textContent, 'Receiving');
   assert.equal(timers.size, 1);
   let [id, timer] = [...timers][0];
   assert.equal(timer.delay, 0); // Slow responses get one fresh poll, no queued catch-up polls.
@@ -74,10 +79,12 @@ async function checkPolling() {
   timers.delete(id);
   const recovered = timer.fn();
   now += 20;
-  pending.resolve({ok: true, json: async () => ({fields: {}, timing: {}, status: 'logging'})});
+  pending.resolve({ok: true, json: async () => ({fields: {}, timing: {}, status: 'logging', warning: 'Low disk space: 24 MB free'})});
   await recovered;
   assert.equal(elements.get('status').textContent, 'logging');
   assert.equal(elements.get('trackFaults').hidden, true);
+  assert.equal(sharedWarning, 'Low disk space: 24 MB free');
+  assert.equal(elements.get('trackHealth').textContent, '1 alert');
   assert.equal([...timers.values()][0].delay, 230); // Healthy connections stay at 4 Hz.
 
   [id, timer] = [...timers][0];
@@ -132,7 +139,7 @@ function checkTrackDetails() {
   assert.equal(elements.get('timingStatus').textContent, 'Lap running');
   context.updateTrackLayout({...healthy, timing: {...healthy.timing, completed: [{number: 1}]}});
   assert.equal(elements.get('completedRuns').open, true);
-  assert.equal(elements.get('completedEmpty').hidden, true);
+  assert.equal(elements.get('completedTable').hidden, false);
   elements.get('completedRuns').open = false;
   context.updateTrackLayout({...healthy, timing: {...healthy.timing, completed: [{number: 1}, {number: 2}]}});
   assert.equal(elements.get('completedRuns').open, false); // Live updates preserve a manual collapse.
@@ -140,10 +147,13 @@ function checkTrackDetails() {
   context.updateTrackLayout({...healthy, live_capture_age_s: 3.2, binary_crc_errors: 4, capture_queue_full_events: 2, log_health: 'low disk space'});
   assert.equal(elements.get('completedRuns').open, false); // Timing reset clears the results.
   assert.equal(elements.get('trackFaults').hidden, false);
-  assert.match(elements.get('trackFaults').textContent, /low disk space.*stale.*4 CRC errors.*2 queue overflows/);
+  assert.match(elements.get('trackFaults').textContent, /low disk space.*stale.*4 CRC errors.*2 queue full events/);
   assert.equal(elements.get('trackHealth').textContent, '4 alerts');
   context.updateTrackLayout(healthy);
   assert.equal(elements.get('trackFaults').hidden, true); // A recovered stream clears its visible alert.
+  context.updateTrackLayout({...healthy, capture_queue_age_s: .30, readiness: {state: 'check', issues: ['RPM trigger missing or stale'], notes: ['Using Pi storage']}});
+  assert.match(elements.get('trackFaults').textContent, /VN300 backlog · 0.30 s/);
+  assert.match(elements.get('runReadiness').textContent, /RPM trigger missing or stale.*Using Pi storage/);
   context.updateTrackLayout({timing: {configured: false}});
   assert.match(elements.get('timingStatus').textContent, /Timing gates aren’t configured/);
   assert.match(elements.get('timingStatus').className, /needs-setup/);
@@ -153,6 +163,59 @@ function checkTrackDetails() {
 }
 
 checkTrackDetails();
+
+function checkSessionsPrimaryDownload() {
+  const elements = Object.fromEntries(
+    ['sessionSearch', 'sessionOrigin', 'sessionSort', 'sessionDriver', 'sessionCourse', 'sessionType', 'sessionCount', 'sessionList']
+      .map(id => [id, {value: '', innerHTML: '', textContent: ''}])
+  );
+  const context = vm.createContext({
+    $: id => elements[id], esc: value => value, bytes: value => `${value} B`, recoveringSession: null,
+    library: {sessions: [
+      {id: 'done', origin: 'current', name: 'VN300_2026-10-24_RUN001', has_timeline: true,
+        metadata: {date_source: 'vn300_utc', sensor_start_time_utc: '2026-10-24T12:00:00Z',
+          start_time_local: '2026-10-19T15:00:00-05:00', run_metadata: {driver: 'Jules', course: 'South', test_type: 'Autocross'}},
+        primary_log: {id: 'ld', name: 'RUN001.ld', size: 42}, files: [
+          {id: 'ld', name: 'RUN001.ld', size: 42}, {id: 'raw', name: 'RUN001.bin', size: 2},
+          {id: 'json', name: 'RUN001_session_metadata.json', size: 3}
+        ]},
+      {id: 'interrupted', origin: 'imported', name: 'VN300_2026-10-22_RUN002',
+        metadata: {run_metadata: {driver: 'jules', course: 'North', test_type: 'Skidpad'}}, recovery_available: true, files: []},
+      {id: 'active', origin: 'current', name: 'VN300_2026-10-20_RUN003', metadata: {}, active: true,
+        files: [{id: 'active-raw', name: 'RUN003.bin', size: 1}]},
+    ]}
+  });
+  vm.runInContext(script.slice(script.indexOf('function sessionDate('), script.indexOf('function renderSessionPickers(')), context);
+  context.renderSessions();
+  const html = elements.sessionList.innerHTML;
+  assert.match(html, /2026-10-24_RUN001.*2026-10-22_RUN002.*2026-10-20_RUN003/);
+  assert.match(html, /datetime="2026-10-24"/);
+  assert.match(html, /href="\/api\/files\/ld">Download \.ld/);
+  assert.match(html, /data-download-session="done">Download ZIP/);
+  assert.match(html, /Files \(3\).*\/api\/files\/ld.*\/api\/files\/raw.*\/api\/files\/json/);
+  assert.doesNotMatch(html, /<pre>|sensor_start_time_utc/);
+  assert.match(html, /data-recover-session="interrupted"\s*>Recover \.ld/);
+  assert.match(html, /Recording \/ flushing/);
+  assert.match(html, /<span>RUN003\.bin/);
+  assert.doesNotMatch(html, /\/api\/files\/active-raw/);
+  assert.equal((elements.sessionDriver.innerHTML.match(/value="jules"/g) || []).length, 1);
+  elements.sessionSort.value = 'oldest';
+  context.renderSessions();
+  assert.match(elements.sessionList.innerHTML, /2026-10-20_RUN003.*2026-10-22_RUN002.*2026-10-24_RUN001/);
+  elements.sessionDriver.value = 'jules';
+  elements.sessionCourse.value = 'north';
+  elements.sessionType.value = 'skidpad';
+  elements.sessionOrigin.value = 'imported';
+  context.renderSessions();
+  assert.match(elements.sessionList.innerHTML, /2026-10-22_RUN002/);
+  assert.doesNotMatch(elements.sessionList.innerHTML, /2026-10-24_RUN001|2026-10-20_RUN003/);
+  assert.equal(elements.sessionCount.textContent, 'Showing 1 of 3 sessions');
+  elements.sessionSearch.value = 'south';
+  context.renderSessions();
+  assert.match(elements.sessionList.innerHTML, /No sessions match/);
+}
+
+checkSessionsPrimaryDownload();
 Promise.all([checkPolling(), checkLogControl()]).then(() => console.log('Dashboard polling, log control, Track alerts, and disclosure refresh checks passed')).catch(error => {
   console.error(error);
   process.exitCode = 1;
