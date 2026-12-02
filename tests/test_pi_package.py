@@ -78,6 +78,7 @@ class PiPackageTests(unittest.TestCase):
                 ('/app.js', 'app.js', 'text/javascript'),
                 ('/sensors.js', 'sensors.js', 'text/javascript'),
                 ('/trace.js', 'trace.js', 'text/javascript'),
+                ('/assets/srt-2027-car.bin', 'assets/srt-2027-car.bin', 'application/octet-stream'),
                 ('/style.css', 'style.css', 'text/css'),
             ):
                 with self.subTest(route=route), urllib.request.urlopen(base + route) as response:

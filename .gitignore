@@ -10,6 +10,7 @@ Thumbs.db
 config/steering_calibration.json
 config/airspeed_calibration.json
 config/can_profile.json
+config/vehicle_dynamics.json
 data/
 .venv/
 archive/build/

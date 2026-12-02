@@ -1,0 +1,28 @@
+{
+  "vehicle": "SRT vehicle identifier",
+  "setup": "Setup and driver identifier",
+  "parameters": {
+    "mass_with_driver_kg": {"value": null, "source": "unknown"},
+    "static_corner_weights_without_driver_n_fl_fr_rl_rr": {"value": null, "source": "unknown", "notes": "Without driver. If loaded mass is unknown, add the Formula SAE 95th-percentile male reference mass to the car mass."},
+    "static_front_weight_fraction": {"value": null, "source": "unknown"},
+    "wheelbase_m": {"value": null, "source": "unknown"},
+    "front_track_m": {"value": null, "source": "unknown"},
+    "rear_track_m": {"value": null, "source": "unknown"},
+    "cg_from_front_axle_center_m_frd": {"value": null, "source": "unknown", "notes": "CG with driver from the front-axle centerline. X is negative behind that axle. Specify the vertical datum."},
+    "yaw_inertia_kg_m2": {"value": null, "source": "unknown"},
+    "sensor_to_vehicle_rotation": {"value": null, "source": "unknown", "notes": "3x3 proper rotation. Rows give the vehicle x, y, z axes in VN300 output coordinates. Enter identity only after mounting and reference-frame verification."},
+    "cg_to_accel_ref_m_frd": {"value": null, "source": "unknown", "notes": "Signed 3D displacement from CG to the acceleration measurement point."},
+    "cg_to_vel_ref_m_frd": {"value": null, "source": "unknown", "notes": "Signed 3D displacement from CG to the configured INS velocity output point."},
+    "rear_axle_fixed": {"value": null, "source": "unknown"},
+    "steering_command_to_axle_deg": {"value": null, "source": "unknown", "notes": "Array of [logged Steering_Angle_deg, equivalent front road-wheel angle in degrees]. Vehicle right positive."},
+    "steering_command_to_fl_deg": {"value": null, "source": "unknown"},
+    "steering_command_to_fr_deg": {"value": null, "source": "unknown"},
+    "suspension_pots": {"value": null, "source": "unknown", "notes": "Per corner FL/FR/RL/RR, give channel, matching LD unit, raw_to_damper_mm lookup, static_damper_mm and wheel_mm_per_damper_mm. Positive means extension. Use a wheel-travel lookup off-line if the ratio is nonlinear."},
+    "tire_sizes_fl_fr_rl_rr": {"value": null, "source": "unknown"},
+    "effective_rolling_radii_m_fl_fr_rl_rr": {"value": null, "source": "unknown"},
+    "target_roll_gradient_deg_per_g": {"value": null, "source": "unknown"},
+    "road_bank_deg": {"value": null, "source": "unknown", "notes": "Constant bank for the selected windows only, in vehicle FRD roll convention. Enter zero only for a verified flat surface."},
+    "static_body_roll_deg": {"value": null, "source": "unknown", "notes": "Vehicle body roll on level ground with this driver and setup."},
+    "tire_model_reference": {"value": null, "source": "unknown", "notes": "Use a team-controlled dataset reference. Keep proprietary tire data outside the repository."}
+  }
+}

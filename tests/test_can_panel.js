@@ -10,7 +10,7 @@ const get=id=>{if(!elements.has(id))elements.set(id,{textContent:'',value:'',hid
 let rendered;
 const context=vm.createContext({Map,Number,JSON,page:'sensors',$:get,setTimeout:()=>{},SRTSensors:{...tree,createTree:()=>({render:nodes=>{rendered=nodes;},expandAll:()=>{},collapseAll:()=>{}})},api:async(_url,body)=>({scaling:{multiplier:body.multiplier,divider:body.divider}})});
 const sensorStart=source.indexOf('let sensorPacket=null');
-vm.runInContext(source.slice(sensorStart,source.indexOf('pollStorage();if',sensorStart)),context);
+vm.runInContext(source.slice(sensorStart,source.indexOf("\nif(page==='live')pollStorage();",sensorStart)),context);
 const flatten=nodes=>nodes.flatMap(n=>[n,...flatten(n.children||[])]);
 const byId=id=>flatten(rendered).find(n=>n.id===id);
 const snapshot={status:{enabled:true,capturing:true,frames:100,decoder:'MoTeC M1 reference'},evictions:0,bandwidth:{percent:12.3,bitrate:1000000,window_s:5,frames_per_s:100},frames:[{id:'0x640',extended:false,data:'03 E8',dlc:2,count:4,age_s:0.1}],signals:[{id:'0x640',name:'Engine › Speed',channel:'Engine_Speed',key:'rpm',value:6000,display_value:3000,raw:1000,age_s:0.1,unit:'rpm',message:'Engine',scaling:{multiplier:1,divider:2}},{id:'0x650',name:'Driver Switch',key:'switch',value:1,display_value:1,value_type:'boolean',raw:1,age_s:3,scaling:{multiplier:1,divider:1}},{id:'0x641',name:'Fuel Volume',key:'volume',value:1e-9,display_value:1e-9,raw:1,age_s:0.1,scaling:{multiplier:1,divider:1}}]};

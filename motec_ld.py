@@ -27,16 +27,24 @@ OPEN_STREAM_LIMIT = 128
 CAPTURE_MANIFEST = 'run.json'
 NAN = math.nan
 NAV_COLUMNS = frozenset({'Latitude_deg', 'Longitude_deg', 'Vel_N_mps', 'Vel_E_mps', 'Vel_D_mps'})
+GPS_UNITS = {'GPS Latitude': 'deg', 'GPS Longitude': 'deg', 'GPS Speed': 'km/h', 'GPS Heading': 'deg'}
+GNSS1_MAP_FIELDS = ('Gnss1Fix', 'Time_GpsTow_s', 'Gnss1Tow_s',
+                    'Gnss1PosLla_Latitude_deg', 'Gnss1PosLla_Longitude_deg',
+                    'Gnss1VelNed_N_mps', 'Gnss1VelNed_E_mps')
 SAMPLE_TYPES = {(7, 2): 'e', (7, 4): 'f', (8, 8): 'd',
                 (0, 2): 'h', (0, 4): 'i', (3, 2): 'h', (3, 4): 'i', (5, 2): 'h', (5, 4): 'i'}
 SOURCE_TAGS = {'B': 'VN300 · BINARY', 'I': 'VN300 · VNINS', 'V': 'VN300 ASCII',
-               'S': 'Steering / airspeed', 'F': 'Mass flow', 'C': 'CAN'}
+               'S': 'Steering / airspeed', 'F': 'Mass flow', 'C': 'CAN', 'D': 'Vehicle dynamics'}
 UNIT_SUFFIXES = {'mps2': 'm/s^2', 'mps': 'm/s', 'rps': 'rad/s', 'mph': 'mph',
                  'deg': 'deg', 'm': 'm', 'ns': 'ns', 's': 's', 'G': 'g',
                  'V': 'V', 'slm': 'slm', 'kPa': 'kPa', 'C': 'degC'}
 
 
 def unit_for(name):
+    if name in GPS_UNITS:
+        return GPS_UNITS[name]
+    if name.startswith(('Gnss1Dop_', 'Gnss2Dop_')):
+        return ''
     return UNIT_SUFFIXES.get(name.rsplit('_', 1)[-1], '') if '_' in name else ''
 
 
@@ -57,7 +65,31 @@ def numeric(value, wide=False):
 def format_for(name):
     # Float32 latitude/longitude would quantize the course position by up to
     # roughly a metre. Preserve precision for position and large time counters.
-    return 'd' if name.endswith(('_ns', 'Tow_s', 'Latitude_deg', 'Longitude_deg')) else 'f'
+    return 'd' if name in ('GPS Latitude', 'GPS Longitude') or name.endswith(
+        ('_ns', 'Tow_s', 'Latitude_deg', 'Longitude_deg')) else 'f'
+
+
+def ins_tracking(status):
+    """VN-300 INS mode 2, valid GNSS fix and no measurement error bits."""
+    return (math.isfinite(status) and 0 <= status <= 0xffff and status == int(status)
+            and int(status) & 0x7f == 0x06)
+
+
+def motec_gps_fields(fields):
+    """i2 track-map inputs from a recent primary GNSS fix."""
+    result = dict.fromkeys(GPS_UNITS, NAN)
+    fix, now, updated, lat, lon, north, east = (fields.get(name, NAN) for name in GNSS1_MAP_FIELDS)
+    age = (now - updated + 302400) % 604800 - 302400
+    if fix not in (3, 4, 7, 8) or not 0 <= age <= 0.5:
+        return result
+    if -90 <= lat <= 90 and -180 <= lon <= 180 and (lat != 0 or lon != 0):
+        result.update({'GPS Latitude': lat, 'GPS Longitude': lon})
+    if math.isfinite(north) and math.isfinite(east):
+        speed = math.hypot(north, east)
+        result['GPS Speed'] = 3.6 * speed
+        if speed >= 1.0:
+            result['GPS Heading'] = math.degrees(math.atan2(east, north)) % 360
+    return result
 
 
 def sample_slot(elapsed, hz):
@@ -79,6 +111,9 @@ def sample_rate(deltas, *, sensor_clock=False):
 
 
 def sync_directory(path):
+    if os.name == 'nt':
+        # The file is already fsynced; the stdlib cannot open a directory fd on Windows.
+        return
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
@@ -203,6 +238,7 @@ class LdCapture:
         self.closed = False
         self.new_entries = False
         self.quality = {}
+        self.derived_error = None
 
     def append(self, source, elapsed, values, *, units=None, key=None, hz=None):
         if not values:
@@ -264,7 +300,7 @@ class LdCapture:
             return HEADER_SIZE + EVENT_SIZE + sum(g.size_bytes() for g in self.streams.values()
                                                   if g.last is not None)
 
-    def finish(self):
+    def finish(self, *, derive=None):
         with self.lock:
             if self.closed:
                 return
@@ -278,7 +314,20 @@ class LdCapture:
                 stream.close()
             self.handles.clear()
         groups = sorted((group for group in self.streams.values() if group.last is not None), key=stream_order)
-        if groups:
+        published = False
+        if groups and derive is not None:
+            try:
+                with tempfile.TemporaryDirectory(prefix='derived-', dir=self.spool) as directory:
+                    extra = derive(Path(directory), groups)
+                    if extra:
+                        self._write([*groups, *extra])
+                        published = True
+            except Exception as exc:
+                # Optional analysis must never prevent saving the sensor channels.
+                self.derived_error = repr(exc)
+                if not published:
+                    self.quality.clear()
+        if groups and not published:
             self._write(groups)
         shutil.rmtree(self.spool)
 
@@ -305,33 +354,7 @@ class LdCapture:
             encoded = ascii_text(value, size)
             head[offset:offset + len(encoded)] = encoded
 
-        table = bytearray()
-        pointer, used = data_start, set()
-        layouts = []
-        for group in groups:
-            hz = group.rate
-            count = sample_slot(group.last, hz) + 1
-            layout = []
-            for (label, unit), kind in zip(group.columns, group.formats):
-                index = len(table) // RECORD_SIZE
-                pos = meta_start + len(table)
-                name = ascii_text(label, 32) or b'Channel'
-                suffix = 2
-                while name.lower() in used:
-                    ending = f' {suffix}'.encode()
-                    name = ascii_text(label, 32 - len(ending)) + ending
-                    suffix += 1
-                used.add(name.lower())
-                size, dtype = (8, 8) if kind == 'd' else (4, 7)
-                layout.append(pointer)
-                if pointer + count * size > 0xffffffff:
-                    raise OSError('MoTeC LD recording exceeds the 4 GiB format limit')
-                table.extend(RECORD.pack(pos - RECORD_SIZE if index else 0,
-                                         pos + RECORD_SIZE if index + 1 < total else 0,
-                                         pointer, count, 0x2ee1 + index, dtype, size, hz, 0, 1, 1, 0,
-                                         name, f'{group.source}{index + 1}'.encode(), ascii_text(unit, 12)))
-                pointer += count * size
-            layouts.append((group, hz, layout))
+        table, layouts, pointer = channel_layout(groups, meta_start, data_start)
 
         partial = self.spool / 'recording.part'
         check_idle()
@@ -342,15 +365,7 @@ class LdCapture:
             with partial.open('xb') as stream:
                 stream.write(head)
                 stream.write(table)
-                for group, hz, offsets in layouts:
-                    index = 0
-                    losses = self.quality.setdefault(group.source, {'slot_collisions': 0})
-                    for block in group.blocks(hz, losses):
-                        check_idle()
-                        for offset, kind, values in zip(offsets, group.formats, zip(*block)):
-                            stream.seek(offset + index * struct.calcsize(kind))
-                            stream.write(struct.pack(f'<{len(block)}{kind}', *values))
-                        index += len(block)
+                write_sample_blocks(stream, layouts, self.quality, check_idle)
                 stream.flush()
                 os.fsync(stream.fileno())
             check_idle()
@@ -358,6 +373,103 @@ class LdCapture:
             sync_directory(self.path.parent)
         finally:
             partial.unlink(missing_ok=True)
+
+
+
+def channel_layout(groups, meta_start, data_start, *, existing=()):
+    prior = list(existing)
+    used = {ascii_text(name, 32).lower() for name in prior}
+    table, layouts, pointer = bytearray(), [], data_start
+    total = len(prior) + sum(len(group.columns) for group in groups)
+    if total > MAX_CHANNELS:
+        raise OSError('Too many MoTeC logging channels')
+    for group in groups:
+        hz = group.rate
+        count = sample_slot(group.last, hz) + 1
+        layout = []
+        for (label, unit), kind in zip(group.columns, group.formats):
+            index = len(prior) + len(table) // RECORD_SIZE
+            pos = meta_start + index * RECORD_SIZE
+            name = ascii_text(label, 32) or b'Channel'
+            suffix = 2
+            while name.lower() in used:
+                ending = f' {suffix}'.encode()
+                name = ascii_text(label, 32 - len(ending)) + ending
+                suffix += 1
+            used.add(name.lower())
+            size, dtype = (8, 8) if kind == 'd' else (4, 7)
+            layout.append(pointer)
+            if pointer + count * size > 0xffffffff:
+                raise OSError('MoTeC LD recording exceeds the 4 GiB format limit')
+            table.extend(RECORD.pack(pos - RECORD_SIZE if index else 0,
+                                     pos + RECORD_SIZE if index + 1 < total else 0,
+                                     pointer, count, 0x2ee1 + index, dtype, size, hz, 0, 1, 1, 0,
+                                     name, f'{group.source}{index + 1}'.encode(), ascii_text(unit, 12)))
+            pointer += count * size
+        layouts.append((group, hz, layout))
+    return table, layouts, pointer
+
+
+def write_sample_blocks(stream, layouts, quality, check_idle=lambda: None):
+    for group, hz, offsets in layouts:
+        index = 0
+        losses = quality.setdefault(group.source, {'slot_collisions': 0})
+        for block in group.blocks(hz, losses):
+            check_idle()
+            for offset, kind, values in zip(offsets, group.formats, zip(*block)):
+                stream.seek(offset + index * struct.calcsize(kind))
+                stream.write(struct.pack(f'<{len(block)}{kind}', *values))
+            index += len(block)
+
+
+def copy_with_derived_channels(source, destination, groups):
+    """Add channels to a new SRT LD while copying every original sample byte."""
+    with source.open('rb') as original:
+        header = read_ld_header(original)
+        meta_start, data_start = struct.unpack_from('<II', header, 8)
+        count = struct.unpack_from('<I', header, 86)[0]
+        size = os.fstat(original.fileno()).st_size
+        if (decode_ld_text(header[1572:1636]) != 'SRT Pi telemetry'
+                or not 1 <= count <= MAX_CHANNELS or meta_start < HEADER_SIZE
+                or data_start != meta_start + count * RECORD_SIZE or data_start > size):
+            raise ValueError('Expected a contiguous SRT Pi LD channel table')
+
+        original.seek(0)
+        prefix = bytearray(original.read(data_start))
+        original_names = []
+        extra_count = sum(len(group.columns) for group in groups)
+        shift = extra_count * RECORD_SIZE
+        for index in range(count):
+            offset = meta_start + index * RECORD_SIZE
+            previous, following, data, samples, _, _, length, *_ = RECORD.unpack_from(prefix, offset)
+            if (previous != (offset - RECORD_SIZE if index else 0)
+                    or following != (offset + RECORD_SIZE if index < count - 1 else 0)
+                    or not data_start <= data <= size or data + samples * length > size):
+                raise ValueError('Invalid original SRT LD channel table')
+            name = decode_ld_text(prefix[offset + 32:offset + 64])
+            original_names.append(name)
+            if name in ('Gnss1Dop_G', 'Gnss1Dop_V', 'Gnss2Dop_G', 'Gnss2Dop_V'):
+                prefix[offset + 72:offset + 84] = b'\0' * 12
+            struct.pack_into('<I', prefix, offset + 8, data + shift)
+        if shift:
+            struct.pack_into('<I', prefix, 12, data_start + shift)
+            struct.pack_into('<I', prefix, 86, count + extra_count)
+            struct.pack_into('<I', prefix, data_start - RECORD_SIZE + 4, data_start)
+
+        table, layouts, end = channel_layout(groups, meta_start, size + shift, existing=original_names)
+        if end > shutil.disk_usage(destination.parent).free:
+            raise OSError('Insufficient disk space to copy the historical log')
+        with tempfile.TemporaryDirectory(prefix='.ld-copy-', dir=destination.parent) as staging:
+            partial = Path(staging) / destination.name
+            with partial.open('xb') as stream:
+                stream.write(prefix)
+                stream.write(table)
+                shutil.copyfileobj(original, stream, length=1024 * 1024)
+                write_sample_blocks(stream, layouts, {})
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.link(partial, destination)
+            sync_directory(destination.parent)
 
 
 def capture_info(spool):

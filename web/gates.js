@@ -21,7 +21,8 @@ function centeredGate(point,width,heading){
 function createEditor({onDirty}){
  const $=id=>document.getElementById(id),canvas=$('gateMap'),ctx=canvas.getContext('2d');
  let areas=[],area=null,image=null,view=null,zoom=1,mode='pan',first=null,hover=null,drag=null,packet=null,receivedAt=0,restorePending=false;
- const W=canvas.width;let H=canvas.height;
+ const W=canvas.width;let H=canvas.height,lastPosition;
+ const gpsControls=document.querySelectorAll('.gps-capture,.gps-center,#gateLocate,#useGpsHeading');
  function say(text){$('gateMapStatus').textContent=text;}
  function fix(){return gpsFix(packet,receivedAt,performance.now());}
  function setPoint(gate,n,p){$(gate+'_lat'+n).value=p.lat.toFixed(8);$(gate+'_lon'+n).value=p.lon.toFixed(8);}
@@ -32,7 +33,7 @@ function createEditor({onDirty}){
  function line(points,color,label){if(points.some(p=>!p))return;const [a,b]=points.map(p=>toPixel(p,view,W,H));ctx.strokeStyle='#fff';ctx.lineWidth=8;ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();ctx.strokeStyle=color;ctx.lineWidth=4;ctx.stroke();[a,b].forEach(p=>{ctx.fillStyle=color;ctx.beginPath();ctx.arc(p.x,p.y,7,0,2*Math.PI);ctx.fill();ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.stroke();});ctx.font='bold 17px Arial';const tx=(a.x+b.x)/2+12,ty=(a.y+b.y)/2-12;ctx.fillStyle='#fff';ctx.fillRect(tx-5,ty-19,ctx.measureText(label).width+10,25);ctx.fillStyle=color;ctx.fillText(label,tx,ty);}
  function draw(){
   if(canvas.offsetParent===null)return;
-  ctx.clearRect(0,0,W,H);ctx.fillStyle='#ecece8';ctx.fillRect(0,0,W,H);if(!view||!area||!image?.complete||!image.naturalWidth)return;
+  ctx.clearRect(0,0,W,H);if(!view||!area||!image?.complete||!image.naturalWidth)return;
   const e=area.extent,a=toPixel(unproject(e.xmin,e.ymax),view,W,H),b=toPixel(unproject(e.xmax,e.ymin),view,W,H);ctx.drawImage(image,a.x,a.y,b.x-a.x,b.y-a.y);
   line([readPoint('start',1),readPoint('start',2)],'#841617','START');if($('mode').value==='autocross')line([readPoint('finish',1),readPoint('finish',2)],'#171717','FINISH');
   if(first){const p=toPixel(first,view,W,H);ctx.fillStyle='#841617';ctx.beginPath();ctx.arc(p.x,p.y,8,0,2*Math.PI);ctx.fill();if(hover)line([first,hover],'#841617','DRAFT');}
@@ -55,8 +56,15 @@ function createEditor({onDirty}){
  $('useGpsHeading').onclick=()=>{try{const p=fix();if(!Number.isFinite(p.heading))throw new Error('Heading unavailable. Enter travel heading.');$('gateHeading').value=((p.heading%360+360)%360).toFixed(1);}catch(e){say(e.message);}};
  document.querySelectorAll('#setupPanel input[id^="start_"],#setupPanel input[id^="finish_"]').forEach(el=>el.addEventListener('input',draw));
  $('mode').addEventListener('change',()=>{setMode('pan');draw();});
- function update(packetValue){packet=packetValue;receivedAt=performance.now();let valid=false;try{const p=fix();$('gateGpsStatus').textContent=`GPS ±${p.uncertainty.toFixed(1)} m`;valid=true;}catch(e){$('gateGpsStatus').textContent=e.message;}
- document.querySelectorAll('.gps-capture,.gps-center,#gateLocate,#useGpsHeading').forEach(btn=>btn.disabled=!valid);draw();}
+ function update(packetValue){
+  packet=packetValue;receivedAt=performance.now();
+  let point,message;
+  try{point=fix();message=`GPS ±${point.uncertainty.toFixed(1)} m`;}catch(e){message=e.message;}
+  if($('gateGpsStatus').textContent!==message)$('gateGpsStatus').textContent=message;
+  gpsControls.forEach(btn=>btn.disabled=!point);
+  const position=point?`${point.lat},${point.lon}`:'';
+  if(lastPosition!==position){lastPosition=position;draw();}
+ }
  function offline(){packet=null;update(null);}
  function restore(){if(!areas.length){restorePending=true;return;}restorePending=false;const p=readPoint('start',1),m=p?project(p.lat,p.lon):null,match=m?areas.find(a=>m.x>=a.extent.xmin&&m.x<=a.extent.xmax&&m.y>=a.extent.ymin&&m.y<=a.extent.ymax):null;if(match&&area!==match){$('gateArea').value=match.id;$('gateArea').onchange();}else draw();}
  try{const saved=localStorage.getItem('srt-gate-area');if([...$('gateArea').options].some(option=>option.value===saved))$('gateArea').value=saved;}catch(e){}

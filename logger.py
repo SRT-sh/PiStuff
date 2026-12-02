@@ -49,8 +49,9 @@ from serial.tools import list_ports
 from bisect import bisect_right
 from dataclasses import asdict, dataclass
 from collections import deque
-from motec_ld import LdCapture, sync_directory
+from motec_ld import LdCapture, motec_gps_fields, sync_directory
 from mass_flow import MassFlowReader, validate_settings as validate_mass_flow_settings
+from vehicle_dynamics import Dynamics, load_parameters, stage_recording
 
 
 # Arduino calibration and continuous capture
@@ -416,6 +417,12 @@ ASCII_MESSAGE_RE = re.compile(r"^VN[A-Z0-9]{2,12}$")
 VN300_BINARY_HEADER = bytes.fromhex("fa 7f f9 1f 4c 00 0d 06 bf a0 04 00 c6 00 1b 06 18 a2 02 00")
 VN300_BINARY_PACKET_LEN = 506
 VN300_BINARY_PAYLOAD_LEN = 484
+# Attitude group bit 8 (YprU), after LinearAccelNed.
+VN300_BINARY_YPRU_HEADER = VN300_BINARY_HEADER[:13] + b"\x01" + VN300_BINARY_HEADER[14:]
+VN300_BINARY_LAYOUTS = {VN300_BINARY_HEADER: VN300_BINARY_PACKET_LEN,
+                        VN300_BINARY_YPRU_HEADER: VN300_BINARY_PACKET_LEN + 12}
+VN300_BINARY_PREFIX = VN300_BINARY_HEADER[:13]
+VN300_YPRU_FIELDS = tuple(f"Attitude_YprU_{angle}_deg" for angle in ("Yaw", "Pitch", "Roll"))
 RUN_FILE_RE = re.compile(r"^VN300_(\d{4}-\d{2}-\d{2})_RUN(\d+)(?:_|\.)")
 RUN_METADATA_FIELDS = [
     "session_file",
@@ -516,6 +523,8 @@ web_effective_can_config = None
 logging_request_generation = 0
 engine_rpm_logging = None
 state_lock = threading.Lock()
+recent_binary_fields = deque(maxlen=150)
+binary_stream_epoch = 0
 run_metadata_lock = threading.Lock()
 active_log_dir = None
 active_base_log_dir = None
@@ -609,6 +618,7 @@ timing_state = {
     "completed": [],
     "current_trace": [],
     "best_trace": [],
+    "previous_trace": [],
     "last_start_cross_s": None,
     "last_finish_cross_s": None,
     "last_point": None,
@@ -1066,6 +1076,19 @@ def update_can_live(msg, decoded_rows):
                 'notes': spec.get('notes', ''), 'value_type': spec.get('value_type', 'number'),
                 'raw': raw, 'value': value, '_time': now,
             }
+
+
+def latest_can_channels(names):
+    """Return the newest decoded sample for each requested channel name."""
+    # Rows are replaced, never edited in place. Filter outside the acquisition lock.
+    with can_live_lock:
+        rows = tuple(can_live_signals.values())
+    latest = {}
+    for row in rows:
+        name = row['channel'].lower()
+        if name in names and (name not in latest or row['_time'] > latest[name]['_time']):
+            latest[name] = row
+    return latest
 
 
 def public_can_snapshot():
@@ -1568,7 +1591,10 @@ def update_capture_health(depth: int, peak: int, full_events: int, age: float):
 
 
 def reset_latest_for_session(session_name: str):
+    global binary_stream_epoch
     with state_lock:
+        binary_stream_epoch += 1
+        recent_binary_fields.clear()
         latest_packet.update({
             "status": "logging",
             "logging": True,
@@ -1605,7 +1631,10 @@ def reset_latest_for_session(session_name: str):
 
 
 def reset_latest_for_setup_stream():
+    global binary_stream_epoch
     with state_lock:
+        binary_stream_epoch += 1
+        recent_binary_fields.clear()
         latest_packet.update({
             "status": "track setup",
             "logging": False,
@@ -1896,16 +1925,15 @@ def vectornav_crc16(data: bytes) -> int:
 
 def binary_packet_crc_ok(packet: bytes) -> bool:
     return (
-        len(packet) == VN300_BINARY_PACKET_LEN
-        and packet.startswith(VN300_BINARY_HEADER)
+        len(packet) == VN300_BINARY_LAYOUTS.get(packet[:len(VN300_BINARY_HEADER)])
         and vectornav_crc16(packet[1:]) == 0
     )
 
 
 def _binary_header_suffix_length(buffer: bytearray) -> int:
-    maximum = min(len(buffer), len(VN300_BINARY_HEADER) - 1)
+    maximum = min(len(buffer), len(VN300_BINARY_PREFIX) - 1)
     for length in range(maximum, 0, -1):
-        if buffer[-length:] == VN300_BINARY_HEADER[:length]:
+        if buffer[-length:] == VN300_BINARY_PREFIX[:length]:
             return length
     return 0
 
@@ -1921,7 +1949,7 @@ def extract_vn300_binary_packets(buffer: bytearray) -> tuple[list[bytes], int, i
     crc_errors = 0
     skipped_bytes = 0
     while True:
-        packet_start = buffer.find(VN300_BINARY_HEADER)
+        packet_start = buffer.find(VN300_BINARY_PREFIX)
         if packet_start < 0:
             keep = _binary_header_suffix_length(buffer)
             remove = len(buffer) - keep
@@ -1932,16 +1960,23 @@ def extract_vn300_binary_packets(buffer: bytearray) -> tuple[list[bytes], int, i
         if packet_start > 0:
             skipped_bytes += packet_start
             del buffer[:packet_start]
-        if len(buffer) < VN300_BINARY_PACKET_LEN:
+        if len(buffer) < len(VN300_BINARY_HEADER):
             break
-        packet = bytes(buffer[:VN300_BINARY_PACKET_LEN])
+        packet_length = VN300_BINARY_LAYOUTS.get(bytes(buffer[:len(VN300_BINARY_HEADER)]))
+        if packet_length is None:
+            skipped_bytes += 1
+            del buffer[0]
+            continue
+        if len(buffer) < packet_length:
+            break
+        packet = bytes(buffer[:packet_length])
         if not binary_packet_crc_ok(packet):
             crc_errors += 1
             skipped_bytes += 1
             del buffer[0]
             continue
         packets.append(packet)
-        del buffer[:VN300_BINARY_PACKET_LEN]
+        del buffer[:packet_length]
     return packets, crc_errors, skipped_bytes
 
 
@@ -2000,7 +2035,8 @@ def parse_vn300_binary_packet(packet: bytes, *, crc_checked=False):
     if not crc_checked and not binary_packet_crc_ok(packet):
         return None
 
-    payload = packet[len(VN300_BINARY_HEADER):len(VN300_BINARY_HEADER) + VN300_BINARY_PAYLOAD_LEN]
+    payload = packet[len(VN300_BINARY_HEADER):-2]
+    has_ypru = packet.startswith(VN300_BINARY_YPRU_HEADER)
     r = BinaryReader(payload)
     fields = {}
 
@@ -2052,6 +2088,8 @@ def parse_vn300_binary_packet(packet: bytes, *, crc_checked=False):
     add_vec(fields, "Attitude_Quat", ("X", "Y", "Z", "W"), r.vecf(4))
     add_vec(fields, "Attitude_LinBodyAcc", ("X_mps2", "Y_mps2", "Z_mps2"), r.vecf(3))
     add_vec(fields, "Attitude_LinAccelNed", ("N_mps2", "E_mps2", "D_mps2"), r.vecf(3))
+    if has_ypru:
+        fields.update(zip(VN300_YPRU_FIELDS, r.vecf(3)))
 
     fields["InsStatus"] = r.u16()
     add_vec(fields, "Ins_PosLla", ("Latitude_deg", "Longitude_deg", "Altitude_m"), r.vecd(3))
@@ -2101,7 +2139,7 @@ def values_as_fields(parsed: dict):
     fields = {}
     for name, value in zip(names, parsed["values"]):
         try:
-            fields[name] = float(value)
+            fields[name] = int(value, 16) if name == "InsStatus" else float(value)
         except ValueError:
             fields[name] = value
 
@@ -2189,6 +2227,7 @@ def reset_timing_state(status: str = "ready"):
         "completed": [],
         "current_trace": [],
         "best_trace": [],
+        "previous_trace": [],
         "last_start_cross_s": None,
         "last_finish_cross_s": None,
         "last_point": None,
@@ -2295,6 +2334,7 @@ def start_timed_segment(start_s: float, cur_point: dict, status: str, warning: s
         "lat": cur_point["lat"],
         "lon": cur_point["lon"],
         "speed_mph": cur_point.get("speed_mph"),
+        "pos_uncertainty_m": cur_point.get("pos_uncertainty_m"),
     }]
     timing_state["last_segment_point"] = cur_point
     timing_state["status"] = warning or status
@@ -2357,6 +2397,7 @@ def append_current_trace(cur_point: dict):
             "lat": cur_point["lat"],
             "lon": cur_point["lon"],
             "speed_mph": cur_point.get("speed_mph"),
+            "pos_uncertainty_m": cur_point.get("pos_uncertainty_m"),
         })
         timing_state["current_trace"] = trace[-2500:]
 
@@ -2392,6 +2433,7 @@ def complete_timed_segment(cross_t: float, segment_type: str, warning: str = "")
     distance_m = timing_state["current_distance_m"]
     warnings = [value for value in (timing_state.get("current_start_warning", ""), warning) if value]
     segment_warning = "; ".join(dict.fromkeys(warnings))
+    timing_state["previous_trace"] = trace
     if not segment_warning and (best_before is None or duration < best_before):
         timing_state["best_lap_s"] = duration
         timing_state["best_trace"] = trace
@@ -2479,11 +2521,12 @@ def update_timing(sample_t: float, fields: dict):
 
 def public_timing_snapshot():
     with timing_lock:
-        hidden = {"last_point", "last_segment_point", "current_trace", "best_trace"}
+        hidden = {"last_point", "last_segment_point", "current_trace", "best_trace", "previous_trace"}
         snapshot = {k: v for k, v in timing_state.items() if k not in hidden}
         snapshot["config"] = dict(track_config)
         snapshot["current_trace"] = list(timing_state["current_trace"][-1200:])
         snapshot["best_trace"] = list(timing_state["best_trace"][-1200:])
+        snapshot["previous_trace"] = list(timing_state["previous_trace"][-1200:])
         return snapshot
 
 
@@ -2554,6 +2597,8 @@ def update_latest_fields(
             latest_packet["updated_monotonic"] = time.monotonic()
             latest_packet["live_capture_monotonic"] = captured_at
             latest_packet["parse_source"] = "binary"
+            published = latest_packet["updated_monotonic"]
+            recent_binary_fields.append((published, captured_at if captured_at is not None else published, fields))
         latest_packet["binary_packets"] += 1
         if isinstance(sample_time, (int, float)) and math.isfinite(sample_time):
             first_time = latest_packet.get("first_binary_sensor_time_s")
@@ -2726,10 +2771,22 @@ def run_session(
     steering: Optional[SteeringReader] = None,
     mass_flow: Optional[MassFlowReader] = None,
     resolve_port=None,
+    *,
+    vehicle_profile: Optional[Path] = None,
 ):
     can_config = can_config or {"enabled": False}
     destination_type = log_destination_type(base_log_dir)
     metadata_snapshot = current_run_metadata()
+    dynamics_report = {}
+    profile = vehicle_profile or CONFIG_DIR / 'vehicle_dynamics.json'
+    try:
+        dynamics = Dynamics(load_parameters(profile))
+    except FileNotFoundError:
+        dynamics = Dynamics({})
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        dynamics_report['profile_error'] = str(exc)
+        logging.warning('Vehicle dynamics profile invalid; saving sensor-frame diagnostics: %s', exc)
+        dynamics = Dynamics({})
     identity = build_run_identity(base_log_dir, metadata_snapshot)
     run_id = identity["run_id"]
     file_prefix = identity["file_prefix"]
@@ -2936,7 +2993,10 @@ def run_session(
                             fields["Pi_Elapsed_Time_s"] = binary_elapsed_s
                             values = {name: value for name, value in fields.items()
                                       if name != "Pi_Elapsed_Time_s" and isinstance(value, (int, float))}
+                            for name in VN300_YPRU_FIELDS:
+                                values.setdefault(name, math.nan)
                             values["VN300_Receipt_Time_s"] = receipt_s
+                            values.update(motec_gps_fields(fields))
                             try:
                                 recording.append("B", binary_elapsed_s, values)
                             except OSError as exc:
@@ -2987,6 +3047,11 @@ def run_session(
                                     values = {name: value if parsed["checksum_ok"] is not False else None
                                               for name, value in zip(field_names_for(msg, len(parsed["values"])),
                                                                      parsed["values"])}
+                                    if msg == "VNINS" and values.get("InsStatus") is not None:
+                                        try:
+                                            values["InsStatus"] = int(values["InsStatus"], 16)
+                                        except ValueError:
+                                            values["InsStatus"] = None
                                     if msg == "VNIMU":
                                         units = {**{f"Accel_{axis}": "m/s^2" for axis in "XYZ"},
                                                  **{f"Gyro_{axis}": "rad/s" for axis in "XYZ"},
@@ -3093,7 +3158,7 @@ def run_session(
         if mass_flow:
             metadata["mass_flow"] = mass_flow.end_recording()
         try:
-            recording.finish()
+            recording.finish(derive=lambda directory, groups: stage_recording(directory, groups, dynamics, dynamics_report))
             if recording.path.is_file():
                 logging.info("MoTeC LD output: %s", recording.path)
         except OSError as exc:
@@ -3102,6 +3167,11 @@ def run_session(
                 error_text = repr(exc)
                 stop_reason = "log write error"
                 set_log_health("write error", write_error=error_text)
+        if recording.derived_error:
+            dynamics_report.update(status='analysis failed', channels=[], error=recording.derived_error)
+            logging.warning('Vehicle dynamics could not be added: %s', recording.derived_error)
+        dynamics_report.setdefault('status', 'no completed capture')
+        metadata['vehicle_dynamics'] = dynamics_report
         with state_lock:
             metadata["ascii_packets"] = latest_packet["ascii_packets"]
             for key in (
@@ -3572,6 +3642,7 @@ def settings_parser():
     parser.add_argument("--shutdown-command", default="/usr/bin/sudo /sbin/shutdown -h now")
     parser.add_argument("--data-dir", type=Path, default=Path.home() / "vn300_data", help="Web imports and results directory outside application source")
     parser.add_argument("--web-only", action="store_true", help="Serve the panel without acquiring hardware (bench verification)")
+    parser.add_argument("--replay-ld", type=Path, help="Provide a MoTeC LD recording for playback in the local web panel")
     return parser
 
 
@@ -3589,6 +3660,8 @@ def main(web_server=None):
         parser.error(f"Invalid settings: {exc}")
     parser.set_defaults(**settings)
     args = parser.parse_args(migrate_sensor_arguments(sys.argv[1:]))
+    if args.replay_ld and (not args.web_only or not web_server or args.dashboard_host not in ("localhost", "127.0.0.1")):
+        parser.error("--replay-ld requires app.py, --web-only and a loopback --dashboard-host")
     global web_settings_path, web_effective_settings, web_effective_can_config
     web_settings_path = args.config.resolve()
     web_effective_settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}

@@ -76,8 +76,8 @@ class SteeringTests(unittest.TestCase):
                     return urllib.request.urlopen(req)
                 try:
                     html = urllib.request.urlopen(url).read().decode()
-                    self.assertIn("Capture Center", html)
-                    self.assertIn("Save Steering Calibration", html)
+                    self.assertIn('data-point="raw_center"', html)
+                    self.assertIn('id="saveSteeringCalibration"', html)
                     self.assertTrue(json.load(post(profile))["steering"]["calibrated"])
                     self.assertEqual(steering.SteeringCalibration.from_file(path).raw_center, 315)
                     self.assertEqual(reader.snapshot()["angle_deg"], 0)

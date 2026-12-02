@@ -20,6 +20,7 @@
   function channelStatus(channel, offline, disconnected = 'Arduino disconnected') {
     if (offline) return 'Panel offline';
     if (!channel.enabled) return 'Disabled';
+    if (channel.status === 'online' && channel.last_age_s >= 2) return 'Stale';
     return ({online: 'Online', stale: 'Stale', disconnected, i2c_error: 'Sensor not responding',
       crc_error: 'CRC error', warming_up: 'Warming up', connecting: 'Connecting', stopped: 'Stopped',
       'waiting for data': 'Waiting for data'})[channel.status] || channel.status || 'Waiting for data';
@@ -78,6 +79,7 @@
   }
   function canDisplayValue(row) {
     const scaling = row.scaling || {multiplier: 1, divider: 1}, value = row.display_value ?? row.value;
+    if (!Number.isFinite(value) && typeof value !== 'boolean') return '—';
     return row.value_type === 'boolean' && scaling.multiplier === 1 && scaling.divider === 1 ? value ? 'On' : 'Off' : valueText(value);
   }
   function filterTree(nodes, query) {
@@ -138,8 +140,11 @@
       branch('flow/health', 'Health & reference conditions', objectNodes('flow/health', f, ['air_slm', 'o2_slm', 'air_raw', 'o2_raw', 'last_age_s']),
         {note: 'Air and O₂ are alternative calibrations of the same flow measurement; they do not measure gas composition. slm = standard liters per minute at 20 °C and 1013.25 hPa.'}));
     const fields = packet.fields || {}, vnAge = packet.live_capture_age_s ?? packet.age_s;
-    const vnStale = offline || !Number.isFinite(vnAge) || vnAge >= 2;
-    const vnStatus = offline ? 'Panel offline' : Object.keys(fields).length ? vnStale ? 'Stale' : 'Online' : 'Waiting for data';
+    const vnInvalid = packet.checksum_ok === false || fields.Checksum_OK === false;
+    const vnDisconnected = packet.vn300_status?.startsWith('disconnected');
+    const vnStatus = offline ? 'Panel offline' : vnDisconnected ? 'Disconnected' : !Object.keys(fields).length ? 'Waiting for data' :
+      !Number.isFinite(vnAge) || vnAge >= 2 ? 'Stale' : vnInvalid ? 'Invalid sample' : 'Online';
+    const vnStale = vnStatus !== 'Online';
     for (const [id, label] of [['imu', 'IMU'], ['attitude', 'Attitude / orientation'], ['gps', 'GPS / position'], ['velocity', 'Velocity / speed']])
       addGroup('motion', id, label, {status: vnStatus, bad: offline || Object.keys(fields).length > 0 && vnStale});
     for (const [key, value] of Object.entries(fields)) {
@@ -154,7 +159,7 @@
       const unit = fieldUnit(key), axis = key.match(/Uncomp(?:Accel|Gyro)_([XYZ])/)?.[1];
       const label = axis ? 'Raw ' + (/UncompAccel/.test(key) ? 'acceleration' : 'gyroscope') + ' · ' + axis + ' (uncompensated)' :
         pretty(key.replace(/_(mps2|mps|rps|deg|mph|kPa|ns|s|m|C|G)$/, ''));
-      group.children.push(leaf('vn/' + key, label, /Latitude|Longitude/.test(key) && Number.isFinite(value) ? value.toFixed(7) : value, unit, {stale: vnStale, source: key}));
+      group.children.push(leaf('vn/' + key, label, /Latitude|Longitude/.test(key) && Number.isFinite(value) ? value.toFixed(7) : value, unit, {stale: vnStale, sample: vnStale ? vnStatus : '', source: key}));
     }
     const status = can.status || packet.can || {}, signals = can.signals || [], frames = can.frames || [];
     for (const row of [...signals].sort((x, y) => parseInt(x.id, 16) - parseInt(y.id, 16) || String(x.name || x.channel).localeCompare(String(y.name || y.channel)))) {
@@ -237,6 +242,7 @@
           entry.button = make('button', 'secondary', entry.form); entry.button.type = 'submit'; text(entry.button, 'Save');
         } else {
           entry.reading = make('div', 'sensor-reading', entry.row); entry.value = make('span', 'sensor-number', entry.reading); entry.unit = make('small', 'sensor-unit', entry.reading);
+          entry.sample = make('small', 'sensor-sample', entry.reading);
         }
         entry.note = make('p', 'sensor-tree-note', item);
       }
@@ -261,7 +267,14 @@
               }
             }
             entry.button.disabled = node.editor.busy;
-          } else {text(entry.value, node.value); text(entry.unit, node.unit); entry.unit.hidden = !node.unit;}
+          } else {
+            text(entry.value, node.value);
+            text(entry.unit, node.unit);
+            entry.unit.hidden = !node.unit;
+            const sample = node.sample || (node.value === '—' ? 'Unavailable' : node.stale ? 'Last sample' : '');
+            text(entry.sample, sample);
+            entry.sample.hidden = !sample;
+          }
         }
         return entry.item;
       });

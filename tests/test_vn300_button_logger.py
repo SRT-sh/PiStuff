@@ -481,6 +481,11 @@ class TraceSpeedTests(unittest.TestCase):
             self.assertEqual([p["speed_mph"] for p in snapshot["best_trace"]], [12.3, 29.2])
             self.assertEqual(snapshot["current_trace"][0]["speed_mph"], 88.0)
             self.assertEqual(snapshot["best_trace"][1]["elapsed_s"], 1.0)
+            logger.append_current_trace({**first, "t": 13.0, "lon": -96.9999, "speed_mph": 30.0})
+            logger.complete_timed_segment(15.0, "lap")
+            snapshot = logger.public_timing_snapshot()
+            self.assertEqual([p["speed_mph"] for p in snapshot["previous_trace"]], [88.0, 30.0])
+            self.assertEqual([p["speed_mph"] for p in snapshot["best_trace"]], [12.3, 29.2])
 
     def test_missing_speed_is_unavailable_instead_of_zero(self):
         with mock.patch.dict(logger.timing_state):
@@ -657,6 +662,8 @@ class SessionPipelineTests(unittest.TestCase):
             raw_bytes = raw_path.read_bytes()
             imu = observed(binary_path, "Checksum_OK")
             samples = ld_data(binary_path)
+            self.assertEqual([value for _, value in observed(binary_path, 'SRT INS Quality Valid')], [0, 0, 0])
+            self.assertEqual(list(log_dir.glob('*.ld')), [binary_path])
             self.assertEqual(observed(binary_path, "Steering_Raw"), [(0.02, 315)])
             self.assertEqual(observed(binary_path, "Mass_Flow_Air_slm"), [(0.02, 0)])
             self.assertEqual(list(log_dir.glob("*.csv")), [log_dir / "VN300_run_metadata.csv"])
@@ -677,6 +684,7 @@ class SessionPipelineTests(unittest.TestCase):
         self.assertEqual(samples["Checksum_OK"][0], 100)
         self.assertAlmostEqual(imu[-1][0] - imu[0][0], 0.02)
         self.assertEqual(metadata["binary_packets"], 3)
+        self.assertEqual(metadata['vehicle_dynamics']['status'], 'saved')
         self.assertEqual(metadata["binary_crc_errors"], 0)
         self.assertEqual(metadata["binary_time_gaps"], 0)
         self.assertEqual(metadata["capture_queue_full_events"], 0)
