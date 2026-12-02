@@ -19,6 +19,7 @@ from unittest import mock
 from test_vn300_button_logger import logger
 import app
 from motec_ld import LdCapture
+from vehicle_dynamics import UNLOADED_CORNER_WEIGHTS
 
 
 def sample_csv():
@@ -88,16 +89,138 @@ class PanelTests(unittest.TestCase):
         self.fail('ZIP preparation did not finish')
 
     def test_direct_routes_offline_assets_and_path_boundaries(self):
-        for page in ('track','live','sensors','sessions','timeline','analysis','models','setup'):
+        for page in ('track','live','sensors','sessions','timeline','analysis','models','setup','vehicle-info'):
             status, data, headers = self.request('/'+page+'?refresh=1')
             self.assertEqual(status, 200)
             self.assertIn(b'SOONER RACING TEAM', data)
         for route in ('/assets/team-logo.png','/assets/team-car.jpg','/report.css','/gates.js','/sensors.js','/trace.js','/timeline.js','/downloads.js','/assets/duck-pond-map.jpg','/assets/ou-map.jpg','/assets/riverwind-map.jpg','/assets/map-areas.json','/examples/airspeed_calibration.example.json'):
             self.assertEqual(self.request(route)[0], 200)
+        for route, filename in (('/tools/csv-viewer', 'SRT Telemetry Viewer.html'),
+                                ('/tools/csv-to-motec', 'SRT CSV to MoTeC.html')):
+            status, body, headers = self.request(route)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers['Content-Type'], 'text/html; charset=utf-8')
+            self.assertEqual(body, (app.APP_DIR / filename).read_bytes())
         for route in ('/help','/logger.py','/assets/../config/settings.json','/api/results/no-job/../../app.py'):
             with self.assertRaises(urllib.error.HTTPError) as err:
                 self.request(route)
             self.assertEqual(err.exception.code, 404)
+
+    def test_replay_picker_preserves_playback_after_rejected_replacement(self):
+        def recording(name, speed):
+            path = self.root / name
+            capture = LdCapture(path, datetime(2026, 10, 22, 9, 30))
+            for i in range(4):
+                capture.append('B', i / 20, {'Speed_mph': speed, 'Roll_deg': -3,
+                                               'SRT Total Lat Force Est': 820}, hz=20)
+            capture.finish()
+            return path.read_bytes()
+
+        first = recording('first.ld', 18)
+        route = '/api/replay?name=first.ld'
+        self.assertFalse(self.get('/api/latest')['replay_picker'])
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            self.request(route, raw=first)
+        self.assertEqual(err.exception.code, 409)
+        logger.web_effective_settings = {'web_only': True}
+        self.assertTrue(self.get('/api/latest')['replay_picker'])
+        replay = json.loads(self.request(route, raw=first)[1])['replay']
+        packet = self.get('/api/latest?track=1&at=.05&replay=' + replay['id'])
+        self.assertEqual(packet['fields']['Speed_mph'], 18)
+        self.assertEqual(packet['dynamics']['values']['SRT Total Lat Force Est'], 820)
+        self.assertEqual(self.get('/api/replay/gps?replay=' + replay['id'])['samples'], [])
+        for name in ('bad.ld', 'bad.csv'):
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                self.request('/api/replay?name=' + name, raw=b'invalid file')
+            self.assertEqual(err.exception.code, 400)
+        self.assertEqual(self.get('/api/latest')['replay']['id'], replay['id'])
+        second = json.loads(self.request('/api/replay?name=second.ld', raw=recording('second.ld', 30))[1])['replay']
+        self.assertNotEqual(second['id'], replay['id'])
+        self.assertFalse(self.get('/api/latest?replay=' + replay['id']).get('replaying', False))
+        self.assertEqual(self.get('/api/latest?replay=' + second['id'])['fields']['Speed_mph'], 30)
+
+    def test_replay_gps_covers_the_recording_and_preserves_fix_gaps(self):
+        path = self.root / 'gps.ld'
+        capture = LdCapture(path, datetime(2026, 10, 22, 9, 30), {'test_type': 'skidpad'})
+        for i in range(1324):
+            mph = 31 if i == 220 else 0 if 800 <= i < 900 else 23
+            capture.append('B', i / 20, {'Latitude_deg': 35 + i / 100_000, 'Longitude_deg': -97,
+                                         'Speed_mph': mph, 'GpsFix': 1 if i == 9 or 300 <= i < 338 else 3}, hz=20)
+        capture.finish()
+
+        logger.web_effective_settings = {'web_only': True}
+        replay = json.loads(self.request('/api/replay?name=gps.ld', raw=path.read_bytes())[1])['replay']
+        route = '/api/replay/gps?replay=' + replay['id']
+        gps = self.get(route)
+        self.assertEqual(gps['test_type'], 'skidpad')
+        self.assertEqual([event['kind'] for event in gps['events']], ['speed', 'gps', 'stop'])
+        self.assertEqual(gps['events'][0], {'kind': 'speed', 'at': 11, 'speed_mph': 31})
+        self.assertAlmostEqual(gps['events'][1]['at'], 15)
+        self.assertEqual(gps['events'][2], {'kind': 'stop', 'at': 40, 'duration_s': 5})
+        samples = gps['samples']
+        self.assertEqual(samples[0], [0, 35, -97, 23, None, None])
+        self.assertEqual(samples[4][0], .4)
+        self.assertIsNone(samples[5])
+        self.assertEqual(samples[6][0], .5)
+        self.assertEqual(samples[-1][0], replay['duration_s'])
+        self.assertGreater(samples[-1][0], 60)
+        logger.web_effective_settings = {'web_only': False}
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            self.get(route)
+        self.assertEqual(err.exception.code, 404)
+
+    def test_replay_stops_use_a_short_dwell_and_ignore_brief_motion_spikes(self):
+        replay = app.BenchReplay.__new__(app.BenchReplay)
+        speed = ([0] * 12 + [5] * 6 + [.4] * 7 + [2] * 6 + [.2] * 10 + [2] * 2 +
+                 [.2] * 9 + [1.5] * 6 + [.95] * 15 + [0] * 12)
+        replay.imu = {'Speed_mph': speed}
+        replay.frames = len(speed)
+        self.assertEqual(list(replay.replay_stops()), [(0, 12), (31, 52), (73, 84)])
+
+        replay.imu.update({'Speed_mph': [0] * 20, 'Vel_E_mps': [.6] * 20,
+                           'Vel_N_mps': [0] * 20, 'VelUncertainty_mps': [.2] * 20})
+        replay.frames = 20
+        self.assertEqual(list(replay.replay_stops()), [])
+        replay.imu = {'Speed_mph': [0] * 12 + [.95] * 20 + [5] * 10}
+        replay.frames = 42
+        self.assertEqual(list(replay.replay_stops()), [(0, 12)])
+
+    def test_vehicle_info_merges_into_logger_profile_and_validates_before_saving(self):
+        config = self.root / 'config'
+        config.mkdir()
+        path = config / 'vehicle_dynamics.json'
+        profile = {'vehicle': 'SRT', 'parameters': {
+            'rear_axle_fixed': {'value': True, 'source': 'measured'},
+            'mass_with_driver_kg': {'value': None, 'source': 'unknown', 'notes': 'Include driver'},
+            'static_corner_weights_n_fl_fr_rl_rr': {'value': [590, 610, 660, 680], 'source': 'measured'},
+        }}
+        path.write_text(json.dumps(profile))
+        route = '/api/vehicle_info'
+        with mock.patch.object(logger, 'CONFIG_DIR', config):
+            self.assertEqual(self.get(route)['values'], {'mass_with_driver_kg': None})
+            self.server.panel.dynamics_stream = 42
+            values = {'mass_with_driver_kg': 242.5, UNLOADED_CORNER_WEIGHTS: [510, 520, 660, 680]}
+            self.assertTrue(self.post(route, {'values': values, 'source': 'measured'})['ok'])
+            self.assertIsNone(self.server.panel.dynamics_stream)
+            self.assertEqual(self.get(route)['values'], values)
+            stored = json.loads(path.read_text())['parameters']
+            self.assertEqual(stored['rear_axle_fixed'], profile['parameters']['rear_axle_fixed'])
+            self.assertEqual(stored['static_corner_weights_n_fl_fr_rl_rr'],
+                             profile['parameters']['static_corner_weights_n_fl_fr_rl_rr'])
+            self.assertEqual(stored['mass_with_driver_kg']['notes'], 'Include driver')
+
+            previous = path.read_bytes()
+            with self.assertRaises(urllib.error.HTTPError) as invalid:
+                self.post(route, {'values': {'mass_with_driver_kg': -10}, 'source': 'measured'})
+            self.assertEqual(invalid.exception.code, 400)
+            logger.recording_busy.set()
+            with self.assertRaises(urllib.error.HTTPError) as busy:
+                self.post(route, {'values': {'mass_with_driver_kg': None}})
+            self.assertEqual(busy.exception.code, 409)
+            self.assertEqual(path.read_bytes(), previous)
+            logger.recording_busy.clear()
+            self.post(route, {'values': {'mass_with_driver_kg': None}})
+            self.assertEqual(json.loads(path.read_text())['parameters']['mass_with_driver_kg']['source'], 'unknown')
 
     def test_storage_and_live_can_api(self):
         logger.reset_can_live()
@@ -127,6 +250,30 @@ class PanelTests(unittest.TestCase):
         # Cached disk probes never take the acquisition lock or run on every poll.
         with mock.patch('app.shutil.disk_usage', side_effect=AssertionError('uncached query')):
             self.assertEqual(self.get('/api/storage'), storage)
+
+    def test_track_reads_compact_can_data_in_normalized_units(self):
+        logger.reset_can_live()
+        self.addCleanup(logger.reset_can_live)
+        msg = type('Frame', (), {'arbitration_id': 0x631, 'is_extended_id': False,
+                                'data': bytes(8), 'dlc': 8})()
+        logger.update_can_live(msg, [({'channel': channel, 'unit': unit}, 0, value)
+                                     for channel, unit, value in (
+                                         ('Gear', 'code', 3), ('Throttle_Position', 'ratio', 0.62),
+                                         ('Brake_Pressure_Front_Sensor', 'kPa', 1000),
+                                         ('Brake_Pressure_Rear_Sensor', 'V', 2), ('RPM', 'rpm', 8800),
+                                         ('Coolant_Temperature', '°F', 194),
+                                     )])
+        with mock.patch.dict(logger.latest_packet, {'can': {'enabled': True, 'capturing': True, 'status': 'online'}}):
+            self.assertNotIn('track_can', self.get('/api/latest'))
+            instruments = self.get('/api/latest?track=1')['track_can']
+        self.assertEqual(set(instruments), {'gear', 'throttle', 'brakeFront', 'brakeRear', 'engineRpm', 'coolantTemp'})
+        self.assertEqual(instruments['gear']['value'], 3)
+        self.assertEqual(instruments['throttle']['value'], 62)
+        self.assertAlmostEqual(instruments['brakeFront']['value'], 145.0377377, places=5)
+        self.assertGreaterEqual(instruments['brakeFront']['age_s'], 0)
+        self.assertIsNone(instruments['brakeRear']['value'])
+        self.assertEqual(instruments['engineRpm']['value'], 8800)
+        self.assertAlmostEqual(instruments['coolantTemp']['value'], 90)
 
     def test_shared_timeline_api_export_and_capture_isolation(self):
         session = self.upload()
@@ -418,6 +565,8 @@ class PanelTests(unittest.TestCase):
         self.assertFalse(any(self.server.panel.imports.iterdir()))
 
     def test_real_analysis_queue_defers_and_saves_exports(self):
+        workspace_data = app.APP_DIR / 'data'
+        workspace_data_existed = workspace_data.exists()
         session = self.upload()
         logger.logging_requested.set()
         job = self.post('/api/jobs', {'command':'laps', 'sessions':[session['id']], 'params':{'auto_sectors':3}})
@@ -433,7 +582,7 @@ class PanelTests(unittest.TestCase):
         self.assertIn(b'SOONER RACING TEAM', html)
         self.assertIn('sandbox allow-scripts',headers['Content-Security-Policy'])
         self.assertTrue((self.server.panel.results / session['id'] / job['id'] / 'job.json').exists())
-        self.assertFalse((app.APP_DIR / 'data').exists())
+        self.assertEqual(workspace_data.exists(), workspace_data_existed)
 
     def test_capture_guard_stops_real_process_and_waits_through_flush(self):
         panel = self.server.panel

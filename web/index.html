@@ -1,27 +1,69 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sooner Racing Team · Telemetry &amp; Analysis</title><link rel="stylesheet" href="/style.css"></head>
+<html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sooner Racing Team · Telemetry &amp; Analysis</title>
+<script>try { if (localStorage.getItem('srt-theme') === 'light') document.documentElement.dataset.theme = 'light'; } catch {}</script>
+<link rel="stylesheet" href="/style.css"></head>
 <body><a class="skip" href="#main">Skip to content</a>
 <header class="masthead">
-<a href="/track" class="brand" aria-label="SOONER RACING TEAM — Track"><img src="/assets/team-logo.png" alt="SOONER RACING TEAM"><span>Telemetry &amp; Analysis</span></a>
-<div class="statusbar"><span><span class="status-dot" id="connectionDot"></span><b id="connectionState">Connecting</b></span><div class="storage-summary"><span><b id="storageLabel">Pi storage</b><b id="globalStorage">Checking</b></span><meter id="storageMeter" min="0" max="1" value="0" aria-label="Available Pi storage"></meter><small id="logStorage"></small></div></div>
-<div class="header-control"><button id="logControl" type="button" disabled>Start Log</button><button id="setupStream" type="button" class="secondary" title="Show live sensor data without recording" disabled>Start stream</button><span id="logControlStatus" aria-live="polite"></span></div>
+  <a href="/live" class="brand" aria-label="SOONER RACING TEAM Telemetry home"><span>SOONER RACING TEAM</span><strong>Telemetry</strong></a>
+  <div class="header-utilities">
+    <div class="panel-connection"><span id="connectionDot" class="status-dot" aria-hidden="true"></span><span id="connectionState" role="status">Connecting to Pi</span></div>
+    <button id="themeToggle" type="button" class="theme-toggle" aria-pressed="false">Light mode</button>
+  </div>
+  <div class="header-capture">
+    <span id="status" class="capture-state" role="status">Checking logger</span>
+    <span id="recordingElapsed" class="capture-clock" title="Elapsed time of the latest recorded VN300 sample" aria-label="Recorded elapsed time" hidden></span>
+  </div>
+  <div class="header-control">
+    <button id="logControl" type="button" disabled>Start Log</button>
+    <button id="setupStream" type="button" class="secondary" title="Show live sensor data without recording" disabled>Start stream</button>
+    <button id="replayControl" type="button" class="secondary" hidden>Stop replay</button>
+  </div>
 </header>
-<nav aria-label="Main navigation"><a href="/track" data-route="track"><span>Track</span></a><a href="/sensors" data-route="sensors"><span>Sensors</span></a><a href="/sessions" data-route="sessions"><span>Sessions</span></a><a href="/timeline" data-route="timeline"><span>Timeline</span></a><a href="/analysis" data-route="analysis"><span>Analysis</span></a><a href="/models" data-route="models"><span>Models</span></a><a href="/setup" data-route="setup"><span>Setup</span></a></nav>
-<main id="main">
+<div class="workspace">
+<nav class="workspace-nav" aria-label="Workspaces">
+  <div class="nav-group"><span>Acquisition</span><a href="/live" data-route="live">Live</a><a href="/track" data-route="track">Vehicle Dynamics</a><a href="/sensors" data-route="sensors">Sensors</a></div>
+  <div class="nav-group"><span>Review</span><a href="/sessions" data-route="sessions">Sessions</a><a href="/timeline" data-route="timeline">Timeline</a><a href="/analysis" data-route="analysis">Analysis</a><a href="/models" data-route="models">Models</a></div>
+  <div class="nav-group"><a href="/setup" data-route="setup">Setup</a><a href="/track?view=vehicle-info" data-route="vehicle-info">Vehicle Info</a></div>
+</nav>
+<main id="main" tabindex="-1">
+<noscript><p class="notice">Enable JavaScript to use the local telemetry console.</p></noscript>
+<div id="logControlStatus" class="notice" role="status"></div>
+<div id="telemetryNotice" class="notice" role="status" hidden></div>
 <div id="pageNotice" class="notice" role="status" hidden></div>
-<div data-page="track" class="page-content track-page">
-<section class="panel track-session">
-<div class="track-runbar">
-<div class="track-run-summary"><span>Recording <b id="status" class="pill off">unknown</b></span><span>Driver <b id="globalDriver">—</b></span><span>Run <b id="globalRun">—</b></span></div>
-<div class="track-run-actions"><button id="editRunInfo" type="button" class="track-link" aria-expanded="false" aria-controls="runInfo">Edit run info</button><a href="/setup#setupPanel" class="track-link">Timing setup ↗</a></div>
-</div>
-<p id="runReadiness" class="track-timing-status" aria-live="polite">Checking recording readiness</p>
-<p id="timingStatus" class="track-timing-status">Waiting for device data</p>
-<div id="runInfo" class="run-info" hidden>
-<p class="run-info-note">For the next recording.</p>
+<section id="replayPanel" class="panel replay-panel" aria-labelledby="replayHeading" hidden>
+  <header class="replay-header">
+    <div><h2 id="replayHeading">Replay timeline</h2><p id="replayFile"></p></div>
+    <div id="replayPicker" hidden>
+      <button id="replayChoose" type="button" class="secondary">Choose .ld file</button>
+      <input id="replayInput" type="file" accept=".ld" aria-label="Replay file" hidden>
+    </div>
+  </header>
+  <p id="replayLoadStatus" role="status"></p>
+  <div id="replaySeek" class="replay-seek" hidden>
+    <div class="replay-transport">
+      <div class="replay-buttons" role="group" aria-label="Playback controls">
+        <button id="replayPreviousLap" type="button" class="secondary" disabled>Previous lap</button>
+        <button id="replayPlay" type="button">Play</button>
+        <button id="replayNextLap" type="button" class="secondary" disabled>Next lap</button>
+      </div>
+      <span id="replayLapStatus" role="status"></span>
+      <output id="replayTime" class="technical" for="replayPosition" aria-live="off"></output>
+    </div>
+    <div class="replay-axis">
+      <label class="sr-only" for="replayPosition">Replay position</label>
+      <input id="replayPosition" type="range" min="0" max="0" step="0.05">
+      <div id="replayScale" class="replay-scale technical" aria-hidden="true"></div>
+      <div id="replayLapLane" class="replay-lane" hidden><span id="replayLapLabel">Laps</span><div id="replayLapMarks" class="replay-mark-track" role="group" aria-labelledby="replayLapLabel"></div></div>
+      <div id="replayStopLane" class="replay-lane" hidden><span id="replayStopLabel">Stops</span><div id="replayStopMarks" class="replay-mark-track" role="group" aria-labelledby="replayStopLabel"></div></div>
+      <div id="replayEventLane" class="replay-lane" hidden><span id="replayEventLabel">Events</span><div id="replayEventMarks" class="replay-mark-track" role="group" aria-labelledby="replayEventLabel"></div></div>
+    </div>
+  </div>
+</section>
+<section id="runInfo" class="panel run-info" aria-labelledby="runInfoHeading" hidden>
+<h2 id="runInfoHeading">Next run details</h2>
 <div class="form">
-<label>Next Run<div id="nextRun" class="next-run">--</div></label>
+<label>Next Run<div id="nextRun" class="next-run">—</div></label>
 <label>Driver<input id="driver" autocomplete="off"></label>
 <label>Test Type<input id="test_type" autocomplete="off" placeholder="autocross, skidpad, brake"></label>
 <label>Course<input id="course" autocomplete="off"></label>
@@ -36,46 +78,254 @@
 <label>Aero<input id="aero_config" autocomplete="off"></label>
 <label>Valid<select id="valid_run"><option value="yes">Yes</option><option value="no">No</option><option value="review">Review</option></select></label>
 <label class="span2">Notes<textarea id="notes"></textarea></label>
-<button id="saveRunMetadata" class="save-button" title="Save run metadata for the next log">
-<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h12l2 2v16H5z"></path><path d="M8 3v6h8V3"></path><path d="M8 21v-7h8v7"></path></svg>
-<span>Save Run Info</span>
-</button>
-<div id="runMetadataSaveStatus" class="save-status" aria-live="polite"></div>
-</div>
+<div class="actions span-all"><button id="saveRunMetadata" type="button">Save run info</button><span id="runMetadataSaveStatus" class="save-status" role="status"></span></div>
 </div>
 </section>
-<section class="panel track-readings" aria-label="Live driving readings">
+<div data-page="live" class="page-content live-page">
+  <header class="page-heading run-heading" id="liveRunHeader">
+    <h1>Live telemetry</h1>
+    <button id="liveEditRunInfo" type="button" class="secondary" aria-expanded="false" aria-controls="runInfo">Edit run info</button>
+  <div class="run-meta"><span><span id="liveRunLabel">Next run</span> <b id="liveRun">—</b></span><span>Driver <b id="liveDriver">—</b></span></div>
+  </header>
+  <p id="liveReadiness" class="readiness" role="status">Checking recording readiness…</p>
+  <div class="live-layout">
+      <section class="panel register live-acquisition" aria-labelledby="devicesHeading">
+        <div class="panel-header"><h2 id="devicesHeading">Acquisition</h2></div>
+        <dl class="health-register">
+          <div><dt>VN300 / IMU</dt><dd id="imuState">Checking</dd></div>
+          <div><dt>CAN bus</dt><dd id="canState">Checking</dd></div>
+          <div><dt>Arduino</dt><dd id="arduinoState">Checking</dd></div>
+          <div><dt>Mass flow</dt><dd id="flowState">Checking</dd></div>
+        </dl>
+      </section>
+    <section class="panel register live-channels" aria-labelledby="channelsHeading">
+      <div class="panel-header"><h2 id="channelsHeading">Live channels</h2><a href="/sensors">All sensors</a></div>
+      <table class="channel-register">
+        <thead><tr><th scope="col">Channel</th><th scope="col">Reading</th><th scope="col">Sample</th></tr></thead>
+        <tbody>
+          <tr data-channel="speed"><th scope="row">Ground speed<small>VN300</small></th><td><span class="live-number">—</span> <small>mph</small></td><td class="live-sample">Checking</td></tr>
+          <tr data-channel="long"><th scope="row">Longitudinal acceleration<small>VN300</small></th><td><span class="live-number">—</span> <small>g</small></td><td class="live-sample">Checking</td></tr>
+          <tr data-channel="lat"><th scope="row">Lateral acceleration<small>VN300</small></th><td><span class="live-number">—</span> <small>g</small></td><td class="live-sample">Checking</td></tr>
+          <tr data-channel="yaw"><th scope="row">Yaw rate<small>VN300</small></th><td><span class="live-number">—</span> <small>rad/s</small></td><td class="live-sample">Checking</td></tr>
+          <tr data-channel="sats"><th scope="row">GNSS satellites<small>VN300</small></th><td><span class="live-number">—</span> <small></small></td><td class="live-sample">Checking</td></tr>
+          <tr data-channel="steering"><th scope="row">Steering angle<small>Arduino</small></th><td><span class="live-number">—</span> <small>°</small></td><td class="live-sample">Checking</td></tr>
+          <tr data-channel="airspeed"><th scope="row">Airspeed estimate<small>Arduino</small></th><td><span class="live-number">—</span> <small>mph</small></td><td class="live-sample">Checking</td></tr>
+          <tr data-channel="flow"><th scope="row">Air-calibrated flow<small>SFM3505</small></th><td><span class="live-number">—</span> <small>slm</small></td><td class="live-sample">Checking</td></tr>
+        </tbody>
+      </table>
+    </section>
+      <section class="panel register live-health" aria-labelledby="healthHeading">
+        <div class="panel-header"><h2 id="healthHeading">System health</h2></div>
+        <dl class="health-register">
+          <div><dt>Log storage</dt><dd id="logStorage" class="technical">Checking</dd></div>
+          <div><dt id="storageLabel">Pi storage</dt><dd id="globalStorage" class="technical">Checking</dd></div>
+          <div class="storage-capacity"><dt class="sr-only">Available Pi storage</dt><dd><meter id="storageMeter" min="0" max="1" value="0" aria-label="Available Pi storage" hidden></meter></dd></div>
+          <div><dt>Logger I/O</dt><dd id="liveLogHealth">Checking</dd></div>
+          <div id="liveDestinationRow" hidden><dt>Log destination</dt><dd id="liveLogDestination"></dd></div>
+          <div><dt>Pi CPU temperature</dt><dd id="liveCpu" class="technical">—</dd></div>
+        </dl>
+      </section>
+  </div>
+</div>
+<div data-page="track" class="page-content track-page" hidden>
+<header class="page-heading run-heading" id="trackRunHeader">
+  <h1>Vehicle Dynamics</h1>
+  <div class="heading-actions"><a href="/track?view=vehicle-info" class="button secondary">Vehicle Info</a><a href="/setup#setupPanel" class="button secondary">Timing setup</a><button id="editRunInfo" type="button" class="secondary" aria-expanded="false" aria-controls="runInfo">Edit run info</button></div>
+  <div class="run-meta"><span><span id="trackRunLabel">Next run</span> <b id="globalRun">—</b></span><span>Driver <b id="globalDriver">—</b></span></div>
+</header>
+<p id="runReadiness" class="readiness" role="status">Checking recording readiness…</p>
+<section class="panel track-readings" aria-labelledby="trackReadingsHeading">
+<div class="panel-header"><h2 id="trackReadingsHeading">Motion &amp; timing</h2><span id="trackSample" class="live-sample">Checking</span></div>
 <div class="track-motion">
-<div class="track-reading track-speed"><div class="label">Speed</div><div id="speed" class="value">-- mph</div></div>
-<div class="track-reading"><div class="label">Longitudinal</div><div id="longG" class="value">-- g</div></div>
-<div class="track-reading"><div class="label">Lateral</div><div id="latG" class="value">-- g</div></div>
+<div class="track-reading track-speed"><div class="label">Speed <span id="speedWarning" class="reading-warning" tabindex="0" hidden>!</span></div><div id="speed" class="value">—</div></div>
+<div class="track-reading"><div class="label">Engine RPM <span id="trackEngineRpmWarning" class="reading-warning" tabindex="0" hidden>!</span></div><div id="trackEngineRpm" class="value">—</div></div>
+<div class="track-reading"><div class="label">Engine coolant <span id="trackCoolantTempWarning" class="reading-warning" tabindex="0" hidden>!</span></div><div id="trackCoolantTemp" class="value">—</div></div>
 </div>
 <div class="track-timing">
-<div class="track-reading"><div class="label">Lap/Run</div><div id="lapCount" class="value">0</div></div>
-<div class="track-reading"><div class="label">Current</div><div id="currentTime" class="value">--</div></div>
-<div class="track-reading"><div class="label">Best</div><div id="bestTime" class="value">--</div></div>
-<div class="track-reading"><div class="label">Live Delta</div><div id="deltaTime" class="value">--</div></div>
+<div class="track-reading"><div id="trackLapLabel" class="label">Lap/Run</div><div id="lapCount" class="value">—</div></div>
+<div class="track-reading"><div class="label">Current</div><div id="currentTime" class="value">—</div></div>
+<div class="track-reading"><div class="label">Best</div><div id="bestTime" class="value">—</div></div>
+<div class="track-reading"><div class="label">Live Delta</div><div id="deltaTime" class="value">—</div></div>
 </div>
 </section>
-<section class="panel trace-panel"><div class="trace-toolbar"><h2>Run trace &amp; speed</h2><div class="trace-legend"><span class="trace-current">Current</span><span class="trace-best">Best</span></div></div><div class="trace-layout"><canvas id="trackPlot" width="900" height="360" tabindex="0" aria-label="Run trace. Hover or tap to inspect speed. Use arrow keys to inspect samples and Escape to clear."></canvas><canvas id="plot" width="900" height="360" tabindex="0" aria-label="Speed history. Hover or tap to locate a sample on the trace. Use arrow keys to inspect samples and Escape to clear."></canvas><div id="traceTooltip" class="trace-tooltip" role="tooltip" hidden></div></div><output id="traceReadout" class="trace-readout"></output></section>
+<div class="track-instruments">
+  <section class="panel trace-panel" aria-labelledby="traceHeading">
+    <div class="trace-toolbar"><h2 id="traceHeading">GPS trace</h2><span id="traceWindow">Waiting for GPS</span>
+      <div class="trace-actions">
+        <button type="button" id="tracePickLap" class="secondary" aria-pressed="false">Set lap point</button>
+        <button type="button" id="traceClearLap" class="secondary" hidden>Clear lap point</button>
+      </div>
+    </div>
+    <p id="timingStatus" class="trace-readout track-timing-status" role="status">Waiting for timing data</p>
+    <p id="traceLapNotice" class="trace-readout" role="status" hidden></p>
+    <div class="trace-layout">
+      <canvas id="trackPlot" width="900" height="360" tabindex="0" aria-label="GPS trace colored by gear. Hover, tap or use arrow keys to inspect samples. During replay, click the current lap or use arrow keys and Enter to seek. When setting a lap point, click or press Enter to select it. Press Escape to clear."></canvas>
+      <div class="trace-key" aria-label="Trace gear colors">
+        <span>Gear</span><span class="trace-gear" data-gear="0">0</span><span class="trace-gear" data-gear="1">1</span><span class="trace-gear" data-gear="2">2</span><span class="trace-gear" data-gear="3">3</span><span class="trace-gear" data-gear="4">4</span><span class="trace-gear" data-gear="5">5</span><span class="trace-gear" data-gear="6">6</span><span class="trace-gear">Other / unknown</span><span class="trace-reference" id="traceReferenceKey" hidden>Previous lap</span>
+      </div>
+      <div id="traceTooltip" class="trace-tooltip" role="tooltip" hidden></div>
+    </div>
+    <p id="traceLiveStatus" class="trace-readout" hidden>Trace shows the last available samples.</p><output id="traceReadout" class="sr-only" aria-live="off"></output>
+  </section>
+  <div class="track-instrument-column">
+    <section class="panel track-input-panel" aria-labelledby="driverInputsHeading">
+      <header class="track-input-heading">
+        <h2 id="driverInputsHeading">Driver inputs</h2>
+        <span id="driverInputsStatus" role="status">Waiting for driver inputs</span>
+      </header>
+      <div class="track-inputs">
+        <dl class="track-input track-throttle">
+          <dt>Throttle <span id="trackThrottleWarning" class="reading-warning" tabindex="0" hidden>!</span></dt>
+          <dd class="track-indicator"><span id="trackThrottleMeter" class="track-meter throttle" aria-hidden="true"><span class="track-meter-fill"></span><span class="track-meter-scale"></span></span></dd>
+          <dd class="track-input-value"><div class="track-input-reading" data-available="false"><strong id="trackThrottleValue">—</strong><small>%</small></div><span id="trackThrottleState"></span></dd>
+        </dl>
+        <section class="track-brakes" aria-labelledby="trackBrakeHeading">
+          <h3 id="trackBrakeHeading">Brake pressure</h3>
+          <dl>
+            <div class="track-input">
+              <dt>Front <span id="trackBrakeFrontWarning" class="reading-warning" tabindex="0" hidden>!</span></dt>
+              <dd class="track-indicator"><span id="trackBrakeFrontMeter" class="track-meter brake" aria-hidden="true"><span class="track-meter-fill"></span><span class="track-meter-scale"></span></span></dd>
+              <dd class="track-input-value"><div class="track-input-reading" data-available="false"><strong id="trackBrakeFrontValue">—</strong><small>psi</small></div><span id="trackBrakeFrontState"></span></dd>
+            </div>
+            <div class="track-input">
+              <dt>Rear <span id="trackBrakeRearWarning" class="reading-warning" tabindex="0" hidden>!</span></dt>
+              <dd class="track-indicator"><span id="trackBrakeRearMeter" class="track-meter brake" aria-hidden="true"><span class="track-meter-fill"></span><span class="track-meter-scale"></span></span></dd>
+              <dd class="track-input-value"><div class="track-input-reading" data-available="false"><strong id="trackBrakeRearValue">—</strong><small>psi</small></div><span id="trackBrakeRearState"></span></dd>
+            </div>
+          </dl>
+        </section>
+        <dl class="track-input track-steering">
+          <dt>Steering <span id="trackSteeringWarning" class="reading-warning" tabindex="0" hidden>!</span></dt>
+          <dd class="track-indicator">
+            <svg id="trackWheelGraphic" class="track-wheel" viewBox="0 0 72 72" data-available="false" aria-hidden="true">
+              <path class="track-wheel-center" d="M36 2v5" />
+              <g id="trackWheel">
+                <circle cx="36" cy="39" r="26" />
+                <path d="M11 34h13l7 4m30-4H48l-7 4M36 44v20M36 13v5" />
+                <circle cx="36" cy="39" r="5" />
+              </g>
+            </svg>
+          </dd>
+          <dd class="track-input-value"><div class="track-input-reading" data-available="false"><strong id="trackSteeringValue">—</strong><small>°</small></div><span id="trackSteeringState"></span></dd>
+        </dl>
+      </div>
+    </section>
+    <section class="panel track-attitude" aria-labelledby="attitudeHeading">
+      <div class="panel-header"><h2 id="attitudeHeading">Vehicle attitude <span id="trackAttitudeWarning" class="reading-warning" tabindex="0" hidden>!</span></h2><span id="trackAttitudeState">Waiting</span></div>
+      <div class="track-car-stage"><canvas id="trackCar" width="420" height="180" aria-hidden="true"></canvas><p id="trackCarEmpty" class="track-car-empty">Waiting for yaw, pitch and roll</p></div>
+      <dl class="attitude-values">
+        <div><dt>Yaw</dt><dd id="trackYaw">—</dd></div><div><dt>Pitch</dt><dd id="trackPitch">—</dd></div><div><dt>Roll</dt><dd id="trackRoll">—</dd></div>
+      </dl>
+      <div class="attitude-accel">
+        <div class="attitude-detail"><h3 id="trackAccelLabel">Body acceleration</h3><span>Yaw rate <b id="trackYawRate">—</b></span></div>
+        <dl class="attitude-values" aria-labelledby="trackAccelLabel">
+          <div><dt class="vector-key vector-long">Longitudinal</dt><dd id="trackAccelLong">—</dd></div>
+          <div><dt class="vector-key vector-lat">Lateral</dt><dd id="trackAccelLat">—</dd></div>
+          <div><dt class="vector-key vector-vert">Vertical</dt><dd id="trackAccelVert">—</dd></div>
+          <div><dt class="vector-key vector-net">Resultant</dt><dd id="trackAccelNet">—</dd></div>
+        </dl>
+      </div>
+    </section>
+  </div>
+</div>
+<section class="panel track-dynamics" aria-labelledby="trackDynamicsHeading">
+  <div class="panel-header"><h2 id="trackDynamicsHeading">Cornering dynamics</h2><span id="trackDynamicsState">Waiting for data</span></div>
+  <div class="track-dynamics-grid">
+    <div class="track-dynamics-plot track-gg">
+      <h3><b>G–G plot <span id="trackGGWarning" class="reading-warning" tabindex="0" hidden>!</span></b><span id="trackGGSource">Last 30 s</span></h3>
+      <div class="track-gg-stage">
+        <canvas id="trackGG" role="img" aria-label="Lateral versus longitudinal linear acceleration in g over the last 30 seconds"></canvas>
+        <div id="trackGGTooltip" class="trace-tooltip" role="tooltip" hidden></div>
+      </div>
+    </div>
+    <div class="track-dynamics-plot">
+      <h3>Roll <span id="trackRollReference">Rear view</span></h3>
+      <canvas id="trackRearRoll" role="img" aria-label="Rear view of the vehicle model with level and body roll reference lines"></canvas>
+      <dl class="attitude-values roll-values">
+        <div><dt>Roll angle <span id="trackRearRollValueWarning" class="reading-warning" tabindex="0" hidden>!</span></dt><dd id="trackRearRollValue">—</dd></div>
+        <div><dt>Left gradient <span id="trackRollLeftWarning" class="reading-warning" tabindex="0" hidden>!</span></dt><dd id="trackRollLeft">—</dd></div>
+        <div><dt>Right gradient <span id="trackRollRightWarning" class="reading-warning" tabindex="0" hidden>!</span></dt><dd id="trackRollRight">—</dd></div>
+      </dl>
+      <p id="trackRollFitStatus" class="track-dynamics-note">Gradients need steady corners at different lateral g.</p>
+    </div>
+    <div class="track-dynamics-readings">
+      <h3>Lateral force estimates</h3>
+      <dl class="attitude-values">
+        <div><dt>Total <span id="trackFyTotalWarning" class="reading-warning" tabindex="0" hidden>!</span></dt><dd id="trackFyTotal">—</dd></div>
+        <div><dt>Front axle <span id="trackFyFrontWarning" class="reading-warning" tabindex="0" hidden>!</span></dt><dd id="trackFyFront">—</dd></div>
+        <div><dt>Rear axle <span id="trackFyRearWarning" class="reading-warning" tabindex="0" hidden>!</span></dt><dd id="trackFyRear">—</dd></div>
+      </dl>
+      <h3>Slip angles</h3>
+      <dl class="attitude-values">
+        <div><dt>Body sideslip <span id="trackSideslipWarning" class="reading-warning" tabindex="0" hidden>!</span></dt><dd id="trackSideslip">—</dd></div>
+        <div><dt>Front axle <span id="trackSlipFrontWarning" class="reading-warning" tabindex="0" hidden>!</span></dt><dd id="trackSlipFront">—</dd></div>
+        <div><dt>Rear axle <span id="trackSlipRearWarning" class="reading-warning" tabindex="0" hidden>!</span></dt><dd id="trackSlipRear">—</dd></div>
+      </dl>
+      <h3>Suspension roll</h3>
+      <dl class="attitude-values roll-values">
+        <div><dt>Front axle <span id="trackSuspensionFrontWarning" class="reading-warning" tabindex="0" hidden>!</span></dt><dd id="trackSuspensionFront">—</dd></div>
+        <div><dt>Rear axle <span id="trackSuspensionRearWarning" class="reading-warning" tabindex="0" hidden>!</span></dt><dd id="trackSuspensionRear">—</dd></div>
+      </dl>
+    </div>
+  </div>
+</section>
 <section class="panel track-secondary">
 <details id="completedRuns" class="track-disclosure"><summary><span>Completed runs</span><span id="completedSummary" class="track-disclosure-status">No completed runs yet</span></summary>
 <div id="completedTable" class="table-scroll" hidden><table><thead><tr><th>#</th><th>Type</th><th>Time</th><th>Delta</th><th>Warning</th></tr></thead><tbody id="laps"></tbody></table></div>
 </details>
-<div class="track-diagnostics">
-<details id="trackDiagnostics" class="track-disclosure"><summary><span>Diagnostics</span><span id="trackHealth" class="track-disclosure-status">Waiting for data</span></summary>
-<div class="track-diagnostic-grid">
-<div class="track-diagnostic"><div class="label">GPS</div><div id="gps" class="value small">--</div></div>
-<div class="track-diagnostic track-stream"><div class="label">Stream</div><div id="stream" class="health-stats"><span><b id="streamHz">—</b><small>Hz</small></span><span><b id="streamQueue">0</b><small>Backlog · ms</small></span><span><b id="streamAge">—</b><small>Age · s</small></span></div><div id="streamErrors" class="health-errors">CRC 0 · gaps 0 · reconnects 0</div></div>
-<div class="track-diagnostic"><div class="label">Log</div><div id="logHealth" class="value small">--</div></div>
-<div class="track-diagnostic"><div class="label">Pi CPU</div><div id="cpuTemp" class="value small">--</div></div>
-</div>
-</details>
 <p id="trackFaults" class="track-faults" role="status" hidden></p>
+</section>
+<div id="trackWarningTooltip" class="reading-warning-tooltip" role="tooltip" hidden></div>
 </div>
+<div data-page="vehicle-info" class="page-content" hidden>
+<header class="page-heading"><h1>Vehicle Info</h1></header>
+<section id="vehicleInfo" class="panel" aria-labelledby="vehicleProfileHeading">
+  <h2 id="vehicleProfileHeading">Vehicle profile</h2>
+  <form id="vehicleInfoForm">
+    <fieldset id="vehicleInfoFields" class="form vehicle-info-fields" disabled aria-label="Vehicle profile">
+      <p class="form-note span-all">Use the setup and driver from the test. Leave unknown values blank.</p>
+      <label>Vehicle<input name="vehicle" maxlength="120"></label>
+      <label>Setup and driver<input name="setup" maxlength="120"></label>
+      <label>Mass with driver (kg)<input name="mass_with_driver_kg" type="number" min="0" step="any"></label>
+      <label>Wheelbase (m)<input name="wheelbase_m" type="number" min="0" step="any"></label>
+      <label>Front track width (m)<input name="front_track_m" type="number" min="0" step="any"></label>
+      <label>Rear track width (m)<input name="rear_track_m" type="number" min="0" step="any"></label>
+      <label>Yaw inertia with driver (kg·m²)<input name="yaw_inertia_kg_m2" type="number" min="0" step="any"></label>
+      <label>Target roll gradient (°/g)<input name="target_roll_gradient_deg_per_g" type="number" min="0" step="any"></label>
+      <label>Road bank (°)<input name="road_bank_deg" type="number" step="any"></label>
+      <label>Static body roll (°)<input name="static_body_roll_deg" type="number" step="any"></label>
+      <fieldset class="form span-all" data-vehicle-group="Corner weights">
+        <legend>Static corner weights without driver (N)</legend>
+        <p class="form-note span-all">If mass with driver is blank, the estimate adds the Formula SAE 95th-percentile male reference of 102 kg.</p>
+        <label>Front left<input name="static_corner_weights_without_driver_n_fl_fr_rl_rr" type="number" min="0" step="any"></label>
+        <label>Front right<input name="static_corner_weights_without_driver_n_fl_fr_rl_rr" type="number" min="0" step="any"></label>
+        <label>Rear left<input name="static_corner_weights_without_driver_n_fl_fr_rl_rr" type="number" min="0" step="any"></label>
+        <label>Rear right<input name="static_corner_weights_without_driver_n_fl_fr_rl_rr" type="number" min="0" step="any"></label>
+      </fieldset>
+      <fieldset class="form span-all" data-vehicle-group="CG position">
+        <legend>CG with driver from front axle center (m)</legend>
+        <p class="form-note span-all">Use forward, right and down coordinates. A CG behind the front axle has a negative forward coordinate.</p>
+        <label>Forward<input name="cg_from_front_axle_center_m_frd" type="number" step="any"></label>
+        <label>Right<input name="cg_from_front_axle_center_m_frd" type="number" step="any"></label>
+        <label>Down<input name="cg_from_front_axle_center_m_frd" type="number" step="any"></label>
+      </fieldset>
+      <label>Source for changed values<select name="source"><option value="">Select source</option><option value="measured">Measured</option><option value="estimated">Estimated</option><option value="calculated">Calculated</option></select></label>
+      <div class="actions span-all"><button id="vehicleInfoSave" type="submit">Save vehicle info</button></div>
+    </fieldset>
+    <p id="vehicleInfoStatus" class="save-status" role="status"></p>
+  </form>
+  <details class="track-brake-scale">
+    <summary>Brake bar range <span id="brakeScaleRange" class="technical">10–1000 psi</span></summary>
+    <form id="brakeScaleForm">
+      <p class="form-note">Changes bar fill for both circuits. Pressure readings stay in psi.</p>
+      <div class="brake-scale-fields"><label>Minimum (psi)<input id="brakeScaleMin" type="number" min="0" step="any" required></label><label>Maximum (psi)<input id="brakeScaleMax" type="number" min="0" step="any" required></label></div>
+      <div class="actions"><button type="submit" class="secondary">Save range</button><span id="brakeScaleStatus" role="status"></span></div>
+    </form>
+  </details>
 </section>
 </div>
 <div data-page="sensors" class="page-content" hidden>
+<header class="page-heading"><h1>Sensors</h1></header>
 <section class="panel sensor-tree-panel">
 <div class="sensor-tree-tools"><label>Filter sensors or channels<input id="sensorSearch" type="search" placeholder="Steering, voltage, IMU, RPM, CAN ID…"></label><div class="sensor-tree-actions"><button id="sensorExpand" type="button" class="secondary">Expand all</button><button id="sensorCollapse" type="button" class="secondary">Collapse all</button></div></div>
 <div class="sensor-tree-heading"><span>Sensor / channel</span><span>Latest value / status</span></div>
@@ -84,8 +334,8 @@
 <p id="canScalingStatus" role="status"></p>
 </section></div>
 <div data-page="sessions" class="page-content" hidden>
-<section class="panel">
-<div class="section-heading"><h2>Session library</h2><div class="session-library-actions"><button id="refreshSessions" type="button" class="secondary">Refresh library</button><button id="downloadAll" type="button" aria-controls="archivePanel">Download All .ld</button></div></div>
+<header class="page-heading"><h1>Sessions</h1><div class="heading-actions"><a href="#sessionImport" class="button secondary">Import</a><button id="downloadAll" type="button" aria-controls="archivePanel">Download all .ld</button></div></header>
+<section class="panel session-library" aria-label="Session library">
 <section id="archivePanel" class="panel archive-panel" hidden aria-labelledby="archiveHeading">
 <h2 id="archiveHeading">Prepare download</h2>
 <progress id="archiveProgress" max="100" value="0" aria-label="ZIP preparation progress"></progress>
@@ -93,24 +343,31 @@
 <p id="archiveFile" class="archive-file"></p>
 <div class="actions"><button id="archiveCancel" type="button" class="secondary" hidden>Cancel preparation</button><a id="archiveReady" class="button" href="#" hidden>Download ZIP</a></div>
 </section>
-<div class="session-filters" role="group" aria-label="Sort and filter sessions">
-<label>Find a session<input id="sessionSearch" type="search" placeholder="Run, driver, course…"></label>
+<div class="session-toolbar">
+<label class="session-search">Find a session<input id="sessionSearch" type="search" placeholder="Run, driver, course…"></label>
 <label>Sort by date<select id="sessionSort"><option value="newest">Newest first</option><option value="oldest">Oldest first</option></select></label>
+<button id="refreshSessions" type="button" class="secondary">Refresh</button>
+</div>
+<details class="session-refine"><summary id="sessionFilterSummary">Filter sessions</summary>
+<div class="session-filters">
 <label>Driver<select id="sessionDriver"><option value="">All drivers</option></select></label>
 <label>Course<select id="sessionCourse"><option value="">All courses</option></select></label>
 <label>Test type<select id="sessionType"><option value="">All test types</option></select></label>
 <label>Source<select id="sessionOrigin"><option value="">All sources</option><option value="current">Current storage</option><option value="pi-local">Pi local</option><option value="imported">Imported</option></select></label>
 </div>
-<p id="sessionCount" class="session-meta" role="status"></p>
+</details>
+<p id="sessionCount" class="session-meta" role="status">Loading sessions…</p>
 <span id="sessionRecoveryStatus" role="status"></span>
 <div id="sessionList" class="session-list"></div>
 </section>
-<section class="panel"><h2>Import files</h2><label class="upload">Logs or model inputs (256 MiB max)<input id="importFiles" type="file" multiple accept=".zip,.ld,.ldx,.blf,.csv,.bin,.json,.tir,.TIR,.dbc"></label><button id="importButton">Import files</button><span id="importStatus" role="status"></span></section>
+<section class="panel" id="sessionImport"><h2>Import files</h2><label class="upload">Logs or model inputs (256 MiB max)<input id="importFiles" type="file" multiple accept=".zip,.ld,.ldx,.blf,.csv,.bin,.json,.tir,.TIR,.dbc"></label><div class="actions"><button id="importButton" type="button">Import files</button><span id="importStatus" role="status"></span></div></section>
+<section class="panel"><h2>Offline CSV tools</h2><div class="heading-actions"><a class="button secondary" href="/tools/csv-viewer" download="SRT Telemetry Viewer.html">Download CSV viewer</a><a class="button secondary" href="/tools/csv-to-motec" download="SRT CSV to MoTeC.html">Download CSV-to-MoTeC converter</a></div></section>
 </div>
 <div data-page="timeline" class="page-content" hidden>
-<section class="panel"><div class="section-heading"><h2>Run timeline</h2><a href="/sessions">Browse sessions</a></div>
+<header class="page-heading"><h1>Run timeline</h1><a class="button secondary" href="/sessions">Browse sessions</a></header>
+<section class="panel timeline-workspace">
 <label>Saved run<select id="timelineSession"><option value="">Choose a finished recording</option></select></label>
-<p id="timelineStatus" role="status"></p>
+<p id="timelineStatus" role="status">Loading saved runs…</p>
 <div id="timelineControls" hidden>
 <p id="timelineClock"></p><div id="timelineWarnings" class="notice" hidden></div>
 <details><summary id="timelineChannelSummary">Choose channels</summary><label>Find a channel<input id="timelineSearch" type="search" placeholder="RPM, steering, flow, acceleration…"></label><div id="timelineChannels" class="timeline-channels"></div></details>
@@ -125,10 +382,12 @@
 <p id="timelineResolution"></p>
 <div class="actions"><label>CSV sample rate (Hz)<input id="timelineHz" type="number" min="1" max="200" value="50" step="any"></label><label class="timeline-all"><input id="timelineAll" type="checkbox">Include all recorded numeric channels</label><button id="timelineExport" type="button" class="secondary">Download combined CSV</button></div>
 </div></section></div>
-<div data-page="analysis" class="page-content" hidden><section class="panel"><div class="section-heading"><h2>Analysis</h2><a class="button secondary" href="/sessions">Browse sessions</a></div><form id="analysisForm"><label>Analysis tool<select id="analysisCommand"><option value="laps">Laps, sectors &amp; session comparisons</option><option value="gg">G-G plots &amp; driver envelopes</option></select></label><fieldset><legend>Source sessions</legend><div class="session-picker" id="analysisSessions"></div></fieldset><div id="analysisParameters"></div><div id="analysisIntro"></div><div class="actions"><button type="submit" id="runAnalysis">Queue analysis</button><span id="analysisStatus" role="status"></span></div></form></section><section class="panel"><h2>Analysis jobs</h2><div id="analysisJobs"></div></section></div>
-<div data-page="models" class="page-content" hidden><section class="panel"><div class="section-heading"><h2>Vehicle &amp; tire models</h2><a class="button secondary" href="/sessions">Import TIR / CSV files</a></div><form id="modelsForm"><label>Model<select id="modelsCommand"><option value="tire-model">Theoretical tire envelope</option><option value="minimum-lap">Minimum-lap model</option><option value="tire-comparison">LC0 / R20 tire comparison</option></select></label><fieldset><legend>Source sessions (optional)</legend><div class="session-picker" id="modelsSessions"></div></fieldset><div id="modelsParameters"></div><div id="modelsIntro"></div><div class="actions"><button type="submit" id="runModel">Queue model</button><span id="modelsStatus" role="status"></span></div></form></section><section class="panel"><h2>Model jobs</h2><div id="modelsJobs"></div></section></div>
+<div data-page="analysis" class="page-content" hidden><header class="page-heading"><h1>Analysis</h1><a class="button secondary" href="/sessions">Browse sessions</a></header><section class="panel"><h2>Analysis parameters</h2><form id="analysisForm"><label>Analysis tool<select id="analysisCommand"><option value="laps">Laps, sectors &amp; session comparisons</option><option value="gg">G-G plots &amp; driver envelopes</option></select></label><fieldset><legend>Source sessions</legend><div class="session-picker" id="analysisSessions"></div></fieldset><div id="analysisParameters"></div><div id="analysisIntro"></div><div class="actions"><button type="submit" id="runAnalysis" disabled>Queue analysis</button><span id="analysisStatus" role="status"></span></div></form></section><section class="panel"><h2>Analysis jobs</h2><div id="analysisJobs"><p class="empty">Loading jobs…</p></div></section></div>
+<div data-page="models" class="page-content" hidden><header class="page-heading"><h1>Vehicle &amp; tire models</h1><a class="button secondary" href="/sessions#sessionImport">Import TIR / CSV files</a></header><section class="panel"><h2>Model parameters</h2><form id="modelsForm"><label>Model<select id="modelsCommand"><option value="tire-model">Theoretical tire envelope</option><option value="minimum-lap">Minimum-lap model</option><option value="tire-comparison">LC0 / R20 tire comparison</option></select></label><fieldset><legend>Source sessions (optional)</legend><div class="session-picker" id="modelsSessions"></div></fieldset><div id="modelsParameters"></div><div id="modelsIntro"></div><div class="actions"><button type="submit" id="runModel" disabled>Queue model</button><span id="modelsStatus" role="status"></span></div></form></section><section class="panel"><h2>Model jobs</h2><div id="modelsJobs"><p class="empty">Loading jobs…</p></div></section></div>
 <div data-page="setup" class="page-content" hidden>
-<section class="panel">
+<header class="page-heading"><h1>Setup</h1></header>
+<nav class="section-links" aria-label="Setup sections"><a href="#deviceSettings">Devices</a><a href="#canMappingPanel">CAN mappings</a><a href="#steeringCalibrationPanel">Steering</a><a href="#setupPanel">Timing gates</a><a href="#airCalibrationPanel">Airspeed</a></nav>
+<section class="panel" id="deviceSettings">
 <h2>Device settings</h2>
 <form id="settingsForm">
 <div class="form" id="deviceFields"></div>
@@ -139,7 +398,7 @@
 <div id="canLibrary"></div>
 </details>
 <details class="settings-details"><summary>GPIO, network &amp; advanced settings</summary><div class="form" id="advancedDeviceFields"></div></details>
-<div class="actions"><button type="submit">Save device settings</button><span class="form-note">Requires a service restart.</span><span id="deviceSettingsStatus" role="status"></span></div>
+<div class="actions"><button type="submit" disabled>Save device settings</button><span class="form-note">Requires a service restart.</span><span id="deviceSettingsStatus" role="status"></span></div>
 </form>
 <details id="effectiveSettings" class="settings-details" hidden><summary>Active configuration</summary>
 <dl><dt>Settings file</dt><dd id="settingsFilePath"></dd><dt>Data folder</dt><dd id="settingsDataPath"></dd></dl>
@@ -150,22 +409,22 @@
 <div class="section-heading"><h2>CAN channel mappings</h2><a class="button secondary" id="downloadCanMap" href="/api/can_mapping/download" download>Download current map</a></div>
 <form id="canMappingForm">
 <div class="can-mapping-tools"><label>Find a channel<input id="canMappingSearch" type="search" placeholder="Name or CAN address"></label><button id="reloadCanMapping" type="button" class="secondary">Reload / discard edits</button><span id="canMappingCount" role="status"></span></div>
-<div class="table-scroll can-mapping-scroll"><table class="can-mapping-table"><thead><tr><th scope="col">Channel</th><th scope="col">CAN address (hex)</th><th scope="col">Layout</th><th scope="col">Source unit</th><th scope="col">Display unit</th></tr></thead><tbody id="canMappingRows"></tbody></table></div>
+<div class="table-scroll can-mapping-scroll" role="region" aria-label="CAN mappings table" tabindex="0"><table class="can-mapping-table"><thead><tr><th scope="col">Channel</th><th scope="col">CAN address (hex)</th><th scope="col">Layout</th><th scope="col">Source unit</th><th scope="col">Display unit</th></tr></thead><tbody id="canMappingRows"></tbody></table></div>
 <p id="canMappingEmpty" class="empty" hidden>No matching channels.</p>
 <div class="actions"><button id="saveCanMapping" type="submit" disabled>Save mappings &amp; units</button><span class="form-note">Addresses apply next run. Display units apply immediately.</span><span id="canMappingStatus" role="status">Loading CAN map…</span></div>
 </form></section>
 <section class="panel" id="steeringCalibrationPanel">
 <h2>Steering calibration</h2>
 <div class="form steering-fields">
-<div class="steering-point"><label>Left raw<input id="raw_left" type="number" step="any"></label><button class="secondary steering-capture" data-point="raw_left" type="button" aria-label="Capture left">Capture</button><label>Left angle (°)<input id="left_angle_deg" type="number" step="any" placeholder="Negative"></label></div>
-<div class="steering-point"><label>Center raw<input id="raw_center" type="number" step="any"></label><button class="secondary steering-capture" data-point="raw_center" type="button" aria-label="Capture center">Capture</button></div>
-<div class="steering-point"><label>Right raw<input id="raw_right" type="number" step="any"></label><button class="secondary steering-capture" data-point="raw_right" type="button" aria-label="Capture right">Capture</button><label>Right angle (°)<input id="right_angle_deg" type="number" step="any" placeholder="Positive"></label></div>
+<div class="steering-point"><label>Left raw<input id="raw_left" type="number" step="any"></label><button disabled class="secondary steering-capture" data-point="raw_left" type="button" aria-label="Capture left">Capture</button><label>Left angle (°)<input id="left_angle_deg" type="number" step="any" placeholder="Negative"></label></div>
+<div class="steering-point"><label>Center raw<input id="raw_center" type="number" step="any"></label><button disabled class="secondary steering-capture" data-point="raw_center" type="button" aria-label="Capture center">Capture</button></div>
+<div class="steering-point"><label>Right raw<input id="raw_right" type="number" step="any"></label><button disabled class="secondary steering-capture" data-point="raw_right" type="button" aria-label="Capture right">Capture</button><label>Right angle (°)<input id="right_angle_deg" type="number" step="any" placeholder="Positive"></label></div>
 </div>
-<div class="actions"><button id="saveSteeringCalibration" class="save-button" type="button">Save steering calibration</button><span class="form-note">Calibrate with the car stationary.</span><span id="steeringCalibrationSaveStatus" class="save-status" aria-live="polite"></span></div>
+<div class="actions"><button id="saveSteeringCalibration" type="button" disabled>Save steering calibration</button><span class="form-note">Calibrate with the car stationary.</span><span id="steeringCalibrationSaveStatus" class="save-status" aria-live="polite"></span></div>
 </section>
 <section class="panel" id="setupPanel">
 <h2>Timing gates</h2>
-<div class="gate-toolbar"><label>Mode<select id="mode"><option value="lap">Lap</option><option value="autocross">Autocross</option></select></label><label>Area<select id="gateArea"><option value="duck-pond">OU Duck Pond open east lot</option><option value="ou">OU campus overview</option><option value="riverwind">Riverwind open south lots</option></select></label><button id="gateLocate" class="secondary" type="button">Center on GPS</button><span id="gateGpsStatus" role="status">GPS unavailable</span></div>
+<div class="gate-toolbar"><label>Mode<select id="mode"><option value="lap">Lap</option><option value="autocross">Autocross</option></select></label><label>Area<select id="gateArea"><option value="duck-pond">OU Duck Pond open east lot</option><option value="ou">OU campus overview</option><option value="riverwind">Riverwind open south lots</option></select></label><button id="gateLocate" class="secondary" type="button">Center on GPS</button><span id="gateGpsStatus">GPS unavailable</span></div>
 <div class="gate-actions"><button id="drawStart" type="button" class="secondary" aria-pressed="false">Draw start gate</button><button id="drawFinish" type="button" class="secondary finish" aria-pressed="false">Draw finish gate</button><button id="mapPan" type="button" class="secondary" aria-pressed="true">Pan</button><button id="mapZoomIn" type="button" class="secondary" aria-label="Zoom in">+</button><button id="mapZoomOut" type="button" class="secondary" aria-label="Zoom out">−</button><button id="mapReset" type="button" class="secondary">Fit area</button></div>
 <canvas id="gateMap" width="1100" height="600" aria-label="Offline timing map. Select Draw start or finish and tap two gate endpoints. Use GPS buttons or coordinates as alternatives."></canvas><div class="map-caption"><span id="gateMapStatus" role="status"></span><small id="mapAttribution">City of Norman · 2025 aerial imagery · offline</small></div>
 <div class="gps-gates"><div><h3>Start gate</h3><button type="button" class="secondary gps-capture" data-gate="start" data-endpoint="1">GPS → endpoint 1</button><button type="button" class="secondary gps-capture" data-gate="start" data-endpoint="2">GPS → endpoint 2</button><button type="button" class="gps-center" data-gate="start">Center gate on GPS</button></div><div class="finish"><h3>Finish gate</h3><button type="button" class="secondary gps-capture" data-gate="finish" data-endpoint="1">GPS → endpoint 1</button><button type="button" class="secondary gps-capture" data-gate="finish" data-endpoint="2">GPS → endpoint 2</button><button type="button" class="gps-center" data-gate="finish">Center gate on GPS</button></div></div>
@@ -173,5 +432,5 @@
 <details><summary>Gate coordinates</summary><div class="form">
 <label>Start latitude 1<input id="start_lat1" type="number" step="0.00000001"></label><label>Start longitude 1<input id="start_lon1" type="number" step="0.00000001"></label><label>Start latitude 2<input id="start_lat2" type="number" step="0.00000001"></label><label>Start longitude 2<input id="start_lon2" type="number" step="0.00000001"></label><label class="finish">Finish latitude 1<input id="finish_lat1" type="number" step="0.00000001"></label><label class="finish">Finish longitude 1<input id="finish_lon1" type="number" step="0.00000001"></label><label class="finish">Finish latitude 2<input id="finish_lat2" type="number" step="0.00000001"></label><label class="finish">Finish longitude 2<input id="finish_lon2" type="number" step="0.00000001"></label></div></details><div class="actions"><button id="saveConfig" type="button">Save timing</button><button id="resetTiming" type="button" class="secondary">Reset laps</button><button id="useGpsHeading" type="button" class="secondary">Use GPS heading</button><span id="timingConfigSaveStatus" class="save-status" aria-live="polite"></span></div>
 </section>
-<section class="panel"><h2>Airspeed calibration</h2><form id="airForm"><label>Calibration JSON (volts to m/s)<textarea id="airCalibration" class="code-input" spellcheck="false" rows="9" required></textarea></label><div class="actions"><button type="submit">Save airspeed calibration</button><button id="airExample" type="button" class="secondary">Load example</button><span id="airStatus" role="status"></span></div></form></section></div>
-</main><script src="/gates.js"></script><script src="/sensors.js"></script><script src="/trace.js"></script><script src="/timeline.js"></script><script src="/downloads.js"></script><script src="/app.js"></script></body></html>
+<section class="panel" id="airCalibrationPanel"><h2>Airspeed calibration</h2><form id="airForm"><label>Calibration JSON (volts to m/s)<textarea id="airCalibration" class="code-input" spellcheck="false" rows="9" required></textarea></label><div class="actions"><button type="submit">Save airspeed calibration</button><button id="airExample" type="button" class="secondary">Load example</button><span id="airStatus" role="status"></span></div></form></section></div>
+</main></div><script src="/gates.js"></script><script src="/sensors.js"></script><script src="/trace.js"></script><script src="/lap-timing.js"></script><script src="/track-instruments.js"></script><script src="/timeline.js"></script><script src="/downloads.js"></script><script src="/app.js"></script></body></html>

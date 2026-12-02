@@ -7,7 +7,9 @@ import shutil
 import tempfile
 import threading
 import time
+from array import array
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import chain
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -17,6 +19,8 @@ import timeline
 from motec_ld import (NAV_COLUMNS, ascii_text, capture_info, navigation_channels, read_channels,
                       read_ld_run_metadata, recover_capture)
 import archive_jobs
+from vehicle_dynamics import (Dynamics, LiveDynamics, ReplayDynamics, STEERING, TRACK_DYNAMICS_CHANNELS, UNLOADED_CORNER_WEIGHTS,
+                              load_parameters, profile_parameters)
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -24,6 +28,7 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 # The panel service and its worker share this file; no per-page Python modules.
 import argparse
 import atexit
+import contextlib
 import csv
 import hashlib
 import importlib.util
@@ -42,6 +47,11 @@ from urllib.parse import parse_qs, unquote
 APP_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD = 256 * 1024 * 1024
 ALLOWED_INPUTS = {'.csv', '.ld', '.ldx', '.blf', '.json', '.bin', '.tir', '.dbc'}
+VEHICLE_INFO_PARAMETERS = frozenset((
+    'mass_with_driver_kg', UNLOADED_CORNER_WEIGHTS, 'wheelbase_m',
+    'front_track_m', 'rear_track_m', 'cg_from_front_axle_center_m_frd',
+    'yaw_inertia_kg_m2', 'target_roll_gradient_deg_per_g', 'road_bank_deg', 'static_body_roll_deg',
+))
 
 # value_in_base = value * factor + offset; temperature needs both terms.
 CAN_UNIT_GROUPS = [
@@ -64,6 +74,22 @@ CAN_UNIT_GROUPS = [
 CAN_UNIT_ALIASES = {'G': 'g', 'm/s²': 'm/s2', 'm/s^2': 'm/s2',
                     'degC': '°C', 'C': '°C', 'degF': '°F', 'F': '°F', 'uL': 'µL'}
 
+TRACK_CAN_CHANNELS = {
+    'gear': ('code', ('gear', 'gear_position', 'gear position', 'gearposition', 'current_gear', 'current gear')),
+    'engineRpm': ('rpm', ('engine_speed', 'engine_rpm', 'rpm', 'engine speed', 'engine rpm')),
+    'coolantTemp': ('°C', ('engine_coolant_temperature', 'coolant_temperature', 'engine coolant temperature',
+                          'coolant temperature', 'coolant_temp')),
+    'throttle': ('%', ('throttle_position', 'throttle position', 'throttleposition', 'tps')),
+    'brakeFront': ('psi', ('brake_pressure_front_sensor', 'brake_pressure_front',
+                           'front_brake_pressure', 'brake pressure front', 'front brake pressure', 'brakepressurefront')),
+    'brakeRear': ('psi', ('brake_pressure_rear_sensor', 'brake_pressure_rear',
+                          'rear_brake_pressure', 'brake pressure rear', 'rear brake pressure', 'brakepressurerear')),
+    **{f'wheel{corner}': ('m/s', (f'wheel_speed_{name}', f'wheel speed {name.replace("_", " ")}'))
+       for corner, name in (('FL', 'front_left'), ('FR', 'front_right'),
+                            ('RL', 'rear_left'), ('RR', 'rear_right'))},
+}
+TRACK_CAN_NAMES = frozenset(name for _, names in TRACK_CAN_CHANNELS.values() for name in names)
+
 
 def can_unit_options(source):
     unit = CAN_UNIT_ALIASES.get(source, source)
@@ -80,6 +106,279 @@ def convert_can_unit(value, source, target):
             tf, to = group[target]
             return (value * sf + so - to) / tf
     raise ValueError(f'Cannot convert {source or "unitless"} to {target or "unitless"}')
+
+
+def track_can_view():
+    rows = logger.latest_can_channels(TRACK_CAN_NAMES)
+    now = time.monotonic()
+    instruments = {}
+    for instrument, (unit, names) in TRACK_CAN_CHANNELS.items():
+        matched = (rows[name] for name in names if name in rows)
+        row = max(matched, key=lambda sample: sample['_time'], default=None)
+        if row is None:
+            continue
+        try:
+            source = row['unit']
+            if instrument == 'gear' and source.lower() in ('', 'code', 'gear'):
+                source = 'code'
+            value = convert_can_unit(row['value'], source, unit)
+        except ValueError:
+            value = None
+        instruments[instrument] = {'value': value, 'age_s': max(0.0, now - row['_time']),
+                                   'channel': row['channel'], 'source_unit': row['unit']}
+        if value is None:
+            instruments[instrument]['invalid_unit'] = unit
+    return instruments
+
+
+class BenchReplay:
+    """Read the selected LD channels on the recording clock for local replay."""
+
+    hz = 20
+    trace_hz = 5
+    lap_hz = 10
+    imu_names = (
+        'Latitude_deg', 'Longitude_deg', 'Gnss1Fix', 'GpsFix', 'Gnss1NumSats', 'Speed_mph', 'Speed_mps',
+        'PosUncertainty_m', 'VelUncertainty_mps', 'Vel_N_mps', 'Vel_E_mps',
+        'Longitudinal_G', 'Lateral_G', 'Vertical_G', 'Yaw_deg', 'Pitch_deg', 'Roll_deg',
+        'Common_YPR_Yaw_deg', 'Common_YPR_Pitch_deg', 'Common_YPR_Roll_deg',
+        'Imu_AngularRate_Z_rps', 'Common_AngularRate_Z_rps',
+        'Attitude_LinBodyAcc_X_mps2', 'Attitude_LinBodyAcc_Y_mps2', 'Attitude_LinBodyAcc_Z_mps2',
+        'InsStatus', 'Ins_PosU_m', 'Ins_VelU_mps',
+    )
+    auxiliary = {
+        'steering': 'Steering_Angle_deg', 'airspeed': 'Airspeed_mph', 'mass_flow': 'Mass_Flow_Air_slm',
+    }
+
+    def __init__(self, path):
+        path = Path(path)
+        if path.suffix.lower() != '.ld':
+            raise ValueError('Replay requires a MoTeC .ld file')
+        channels = read_channels(path)
+        # Prefer channels belonging to the same navigation stream in SRT recordings.
+        navigation = navigation_channels(channels)
+        by_name = {c.name.casefold(): c for c in channels if c.count}
+        imu = {name: navigation.get(name) or by_name.get(name.casefold()) for name in self.imu_names}
+        imu = {name: channel for name, channel in imu.items() if channel and channel.count}
+        for axis in ('Latitude', 'Longitude'):
+            if channel := by_name.get(f'gps {axis.lower()}'):
+                imu.setdefault(f'{axis}_deg', channel)
+        speed = imu.get('Speed_mph') or imu.get('Speed_mps')
+        speed_conversion = None
+        if speed is None:
+            for name in ('gps speed', 'vehicle speed', 'vehicle_speed'):
+                if channel := by_name.get(name):
+                    try:
+                        speed_conversion = convert_can_unit(1, channel.unit, 'mph')
+                    except ValueError:
+                        continue
+                    speed = channel
+                    break
+        if not speed:
+            raise ValueError('Replay needs a recorded VN300, GPS or vehicle speed channel')
+        self.frames = (speed.count - 1) * self.hz // speed.hz + 1
+        if self.frames > 10 * 3600 * self.hz:
+            raise ValueError('Replay supports up to 10 hours per recording')
+        self.info = {'id': uuid.uuid4().hex, 'name': path.name, 'hz': self.hz,
+                     'duration_s': (self.frames - 1) / self.hz}
+        self.test_type = read_ld_run_metadata(path)['test_type']
+        profile = logger.CONFIG_DIR / 'vehicle_dynamics.json'
+        self.profile_status = ''
+        try:
+            calibration = Dynamics(load_parameters(profile) if profile.is_file() else {})
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logging.warning('Replay vehicle profile could not be loaded: %s', exc)
+            calibration = Dynamics({})
+            self.profile_status = 'Invalid vehicle profile'
+        with path.open('rb') as stream:
+            self.imu = {name: self.sample(channel, stream) for name, channel in imu.items()}
+            self.dynamics = {name: self.sample(channel, stream) for name in TRACK_DYNAMICS_CHANNELS
+                             if (channel := by_name.get(name.casefold())) is not None}
+            self.replay_dynamics = ReplayDynamics(channels, stream, calibration, self.frames, self.hz)
+            if speed_conversion is not None:
+                self.imu['Speed_mph'] = self.sample(speed, stream, speed_conversion)
+            elif 'Speed_mph' not in self.imu:
+                self.imu['Speed_mph'] = array('d', (value / .44704 for value in self.imu['Speed_mps']))
+            self.devices = {key: self.sample(by_name[name.casefold()], stream, hold_s=.5)
+                            for key, name in self.auxiliary.items() if name.casefold() in by_name}
+            self.can = {}
+            for key, (unit, names) in TRACK_CAN_CHANNELS.items():
+                channel = next((by_name[name] for name in names if name in by_name), None)
+                if channel is None:
+                    continue
+                source = channel.unit
+                if key == 'gear' and source.lower() in ('', 'code', 'gear'):
+                    source = 'code'
+                try:
+                    offset = convert_can_unit(0, source, unit)
+                    factor = convert_can_unit(1, source, unit) - offset
+                except ValueError:
+                    continue
+                self.can[key] = self.sample(channel, stream, factor, offset, hold_s=2 if key == 'coolantTemp' else .5)
+
+    def sample(self, channel, stream, factor=1, offset=0, *, hold_s=0):
+        length = min(self.frames, (channel.count * self.hz + channel.hz - 1) // channel.hz)
+        samples = array('d')
+        source_index = -1
+        values = enumerate(channel.values(stream))
+        last_valid = None
+        for index in range(length):
+            target = index * channel.hz // self.hz
+            while source_index < target:
+                source_index, value = next(values)
+                if hold_s and math.isfinite(value):
+                    last_valid = source_index, value * factor + offset
+            # Sparse CAN and auxiliary LD channels have padding between arrivals.
+            # Carry a recent recorded reading forward, while preserving longer gaps.
+            if hold_s and last_valid and index / self.hz - last_valid[0] / channel.hz <= hold_s:
+                samples.append(last_valid[1])
+            else:
+                samples.append(value * factor + offset)
+        return samples
+
+    @staticmethod
+    def at(series, index):
+        if 0 <= index < len(series) and math.isfinite(series[index]):
+            return series[index]
+        return None
+
+    def lap_samples(self):
+        """Return GPS rows on the replay clock, with null marking a break in the trace."""
+        latitudes = self.imu.get('Latitude_deg')
+        longitudes = self.imu.get('Longitude_deg')
+        if latitudes is None or longitudes is None:
+            return []
+        speed = self.imu['Speed_mph']
+        fix = self.imu.get('Gnss1Fix', ())
+        gps_fix = self.imu.get('GpsFix', ())
+        uncertainty = self.imu.get('PosUncertainty_m', ())
+        gear = self.can.get('gear', ())
+        stride = self.hz // self.lap_hz
+        samples = []
+        for i, (lat, lon, mph) in enumerate(zip(latitudes, longitudes, speed)):
+            quality = self.at(fix, i)
+            if quality is None:
+                quality = self.at(gps_fix, i)
+            if (not (-90 <= lat <= 90 and -180 <= lon <= 180) or (lat, lon) == (0, 0) or
+                    not math.isfinite(mph) or (quality is not None and quality < 2)):
+                # Retain gaps even when the invalid frame falls between scan samples.
+                if samples and samples[-1] is not None:
+                    samples.append(None)
+            elif i % stride == 0 or i == self.frames - 1:
+                samples.append((i / self.hz, lat, lon, mph, self.at(uncertainty, i), self.at(gear, i)))
+        return samples
+
+    def replay_stops(self):
+        """Use a short dwell and separate entry and exit thresholds for stops."""
+        east = self.imu.get('Vel_E_mps', ())
+        north = self.imu.get('Vel_N_mps', ())
+        uncertainty = self.imu.get('VelUncertainty_mps', ())
+        fix = self.imu.get('Gnss1Fix', ())
+        legacy_fix = self.imu.get('GpsFix', ())
+        entered = leaving = None
+        confirmed = False
+        for i, mph in enumerate(self.imu['Speed_mph']):
+            if not math.isfinite(mph):
+                if confirmed:
+                    yield entered, i
+                entered = leaving = None
+                confirmed = False
+                continue
+            mph = abs(mph)
+            e, n, sigma = self.at(east, i), self.at(north, i), self.at(uncertainty, i)
+            if e is not None and n is not None and sigma is not None and 0 <= sigma <= .5:
+                quality = self.at(fix, i)
+                if quality is None:
+                    quality = self.at(legacy_fix, i)
+                if quality is None or quality >= 2:
+                    mph = max(mph, math.hypot(e, n) / .44704)
+            if not confirmed:
+                if mph <= .75:
+                    entered = i if entered is None else entered
+                    confirmed = (i - entered) / self.hz >= .45
+                else:
+                    entered = None
+            elif mph > .75:
+                leaving = i if leaving is None else leaving
+                departure_dwell = .2 if mph >= 1.25 else .65
+                if (i - leaving) / self.hz >= departure_dwell:
+                    yield entered, leaving
+                    entered = leaving = None
+                    confirmed = False
+            else:
+                leaving = None
+        if confirmed:
+            yield entered, self.frames - 1
+
+    def replay_events(self, gps_samples):
+        events = [{'kind': 'stop', 'at': start / self.hz, 'duration_s': (end - start) / self.hz}
+                  for start, end in self.replay_stops()]
+        speed = self.imu['Speed_mph']
+        top_index, top_speed = 0, 0
+        for i, mph in enumerate(speed):
+            if mph > top_speed and math.isfinite(mph):
+                top_index, top_speed = i, mph
+        if top_speed >= 5:
+            events.append({'kind': 'speed', 'at': top_index / self.hz, 'speed_mph': top_speed})
+
+        last_time = None
+        for row in chain(gps_samples, ((self.info['duration_s'],),)):
+            if row is None:
+                continue
+            time_s = row[0]
+            gap_start = min(last_time + 1 / self.lap_hz, time_s) if last_time is not None else 0
+            if time_s - gap_start >= 1.5 and gps_samples:
+                events.append({'kind': 'gps', 'at': gap_start, 'duration_s': time_s - gap_start})
+            last_time = time_s
+        return sorted(events, key=lambda event: event['at'])
+
+    def trace(self, index):
+        if 'Latitude_deg' not in self.imu or 'Longitude_deg' not in self.imu:
+            return []
+        points = []
+        interrupted = False
+        stride = self.hz // self.trace_hz
+        first = max(0, index - 60 * self.hz)
+        indices = range((first + stride - 1) // stride * stride, index, stride)
+        for i in chain(indices, (index,)):
+            lat = self.at(self.imu['Latitude_deg'], i)
+            lon = self.at(self.imu['Longitude_deg'], i)
+            fix = self.at(self.imu.get('Gnss1Fix', ()), i)
+            valid_coordinates = (lat is not None and lon is not None and
+                                 -90 <= lat <= 90 and -180 <= lon <= 180 and (lat, lon) != (0, 0))
+            if not valid_coordinates or (fix is not None and fix < 2):
+                interrupted = True
+                continue
+            points.append({'lat': lat, 'lon': lon, 'elapsed_s': (i - index) / self.hz,
+                           'key': i, 'speed_mph': self.at(self.imu['Speed_mph'], i),
+                           'pos_uncertainty_m': self.at(self.imu.get('PosUncertainty_m', ()), i),
+                           'gear': self.at(self.can.get('gear', ()), i), 'breakBefore': interrupted})
+            if i == index and i % stride:
+                points[-1]['transient'] = True
+            interrupted = False
+        return points
+
+    def packet(self, seconds, track):
+        index = min(self.frames - 1, int(min(seconds, self.info['duration_s']) * self.hz + 1e-9))
+        position = index / self.hz
+        fields = {name: self.at(series, index) for name, series in self.imu.items()}
+        fields['Pi_Elapsed_Time_s'] = position
+        channels = {key: {'value': self.at(series, index), 'age_s': 0} for key, series in self.can.items()}
+        devices = {}
+        for key, field in (('steering', 'angle_deg'), ('airspeed', 'speed_mph'), ('mass_flow', 'air_slm')):
+            value = self.at(self.devices.get(key, ()), index)
+            devices[key] = {'status': 'online', 'last_age_s': 0, field: value, 'sample_status': 'ok'} if value is not None else None
+        dynamics = None
+        if track:
+            recorded = {name: self.at(series, index) for name, series in self.dynamics.items()}
+            dynamics = self.replay_dynamics.snapshot(index, recorded)
+            dynamics['profile_status'] = self.profile_status
+        return dict(devices, replaying=True, replay_position_s=position, setup_streaming=True,
+                    fields=fields, live_capture_age_s=0, vn300_status='online',
+                    can={'status': 'online', 'capturing': True, 'last_age_s': 0} if channels else None,
+                    track_can=channels, session='ld-replay',
+                    dynamics=dynamics,
+                    timing={'configured': True, 'recent_trace': self.trace(index) if track else []})
 
 
 def json_safe(value):
@@ -280,6 +579,85 @@ def analysis_schema():
 
 
 class PanelService:
+    def vehicle_profile(self):
+        path = logger.CONFIG_DIR / 'vehicle_dynamics.json'
+        try:
+            profile = json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            profile = {'parameters': {}}
+        profile_parameters(profile)
+        return path, profile
+
+    def vehicle_info(self):
+        _, profile = self.vehicle_profile()
+        return {
+            'vehicle': profile.get('vehicle', ''), 'setup': profile.get('setup', ''),
+            'values': {name: item['value'] for name, item in profile['parameters'].items()
+                       if name in VEHICLE_INFO_PARAMETERS},
+        }
+
+    def save_vehicle_info(self, body):
+        values = body.get('values', {})
+        source = body.get('source')
+        if (body.keys() - {'vehicle', 'setup', 'values', 'source'} or not isinstance(values, dict)
+                or values.keys() - VEHICLE_INFO_PARAMETERS):
+            raise ValueError('Unknown vehicle info field')
+        if any(value is not None for value in values.values()) and source not in ('measured', 'estimated', 'calculated'):
+            raise ValueError('Select the source of the changed values')
+        with logger.acquisition_lock, self.dynamics_lock:
+            if capture_active():
+                raise RuntimeError('Stop recording before saving vehicle info')
+            path, profile = self.vehicle_profile()
+            for name in ('vehicle', 'setup'):
+                if name in body:
+                    value = body[name]
+                    if not isinstance(value, str) or len(value) > 120:
+                        raise ValueError(f'{name.capitalize()} must be text up to 120 characters')
+                    profile[name] = value.strip()
+            for name, value in values.items():
+                item = profile['parameters'].setdefault(name, {})
+                item.update(value=value, source='unknown' if value is None else source)
+            LiveDynamics(profile_parameters(profile))
+            atomic_json(path, profile)
+            self.dynamics_stream = None
+        return {'ok': True}
+
+    def track_dynamics(self, stream, samples, steering):
+        with self.dynamics_lock:
+            # Concurrent clients can return from the snapshot in reverse order.
+            if not samples or samples[-1][0] < self.dynamics_sample:
+                return {}
+            if stream != self.dynamics_stream:
+                self.dynamics_stream = stream
+                profile = logger.CONFIG_DIR / 'vehicle_dynamics.json'
+                try:
+                    params = load_parameters(profile) if profile.is_file() else {}
+                    self.dynamics = LiveDynamics(params)
+                    self.dynamics_error = ''
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    logging.warning('Live vehicle profile could not be loaded: %s', exc)
+                    self.dynamics = LiveDynamics({})
+                    self.dynamics_error = f'Invalid vehicle profile. {exc}'
+            pots = self.dynamics.calibration.pots
+            channels = logger.latest_can_channels({pot['channel'].lower() for pot in pots.values()}) if pots else {}
+            steering_age = steering.get('last_age_s')
+            steering_time = (time.monotonic() - steering_age if steering.get('status') == 'online'
+                             and steering.get('outside_calibration') is False
+                             and type(steering_age) in (int, float) else -math.inf)
+            for published, captured, fields in samples:
+                if published <= self.dynamics_sample:
+                    continue
+                auxiliary = {}
+                if abs(captured - steering_time) <= .025:
+                    auxiliary.update(zip(STEERING, (steering.get('angle_deg'), 0)))
+                for corner, pot in pots.items():
+                    channel = channels.get(pot['channel'].lower())
+                    if channel and channel['unit'] == pot['unit'] and abs(captured - channel['_time']) <= .025:
+                        auxiliary[corner] = channel['value']
+                self.dynamics.observe(fields, auxiliary)
+                self.dynamics_sample = published
+            return {**self.dynamics.snapshot(), 'profile_status': self.dynamics_error}
+
     def _can_config(self):
         config = logger.web_effective_can_config
         if config is None:
@@ -493,6 +871,9 @@ class PanelService:
             return volumes
 
     def __init__(self, directory):
+        self.dynamics_lock = threading.Lock()
+        self.dynamics_stream = None
+        self.dynamics_sample = -math.inf
         self.root = Path(directory).expanduser().resolve()
         if self.root == APP_DIR or self.root.is_relative_to(APP_DIR):
             raise ValueError('Web runtime data must be outside application source; use --data-dir')
@@ -928,7 +1309,9 @@ class PanelService:
 
 
 def run_analysis_worker(manifest):
-    os.nice(10)
+    if hasattr(os, 'nice'):
+        with contextlib.suppress(OSError):
+            os.nice(10)
     job = json.loads(Path(manifest).read_text())
     if job['command'] == 'legacy-ld':
         signal_map = logger.load_can_signal_map(Path(job['signal_map']))
@@ -999,15 +1382,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
         assets = {
             "/": ("index.html", "text/html; charset=utf-8"),
             "/index.html": ("index.html", "text/html; charset=utf-8"),
-            **{route: ("index.html", "text/html; charset=utf-8") for route in ("/track", "/live", "/sensors", "/sessions", "/timeline", "/analysis", "/models", "/setup")},
+            **{route: ("index.html", "text/html; charset=utf-8") for route in ("/track", "/live", "/sensors", "/sessions", "/timeline", "/analysis", "/models", "/setup", "/vehicle-info")},
             "/report.css": ("report.css", "text/css; charset=utf-8"),
             "/gates.js": ("gates.js", "text/javascript; charset=utf-8"),
             "/sensors.js": ("sensors.js", "text/javascript; charset=utf-8"),
             "/trace.js": ("trace.js", "text/javascript; charset=utf-8"),
+            "/lap-timing.js": ("lap-timing.js", "text/javascript; charset=utf-8"),
+            "/track-instruments.js": ("track-instruments.js", "text/javascript; charset=utf-8"),
+            "/assets/srt-2027-car.bin": ("assets/srt-2027-car.bin", "application/octet-stream"),
             "/timeline.js": ("timeline.js", "text/javascript; charset=utf-8"),
             "/downloads.js": ("downloads.js", "text/javascript; charset=utf-8"),
             "/app.js": ("app.js", "text/javascript; charset=utf-8"),
             "/style.css": ("style.css", "text/css; charset=utf-8"),
+            "/tools/csv-viewer": ("../SRT Telemetry Viewer.html", "text/html; charset=utf-8"),
+            "/tools/csv-to-motec": ("../SRT CSV to MoTeC.html", "text/html; charset=utf-8"),
         }
         for name in ("team-logo.png", "team-car.jpg", "duck-pond-map.jpg", "ou-map.jpg", "riverwind-map.jpg", "map-areas.json"):
             assets["/assets/" + name] = ("assets/" + name, mimetypes.guess_type(name)[0])
@@ -1035,7 +1423,28 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_json(self.panel.can_snapshot())
             return
 
-        if self.path.startswith("/api/latest"):
+        if path == '/api/replay/gps' or self.path.startswith("/api/latest"):
+            query = parse_qs(urlsplit(self.path).query)
+            track = query.get('track') == ['1']
+            web_only = logger.web_effective_settings.get('web_only', False)
+            can_choose_replay = web_only and self.server.server_address[0] == '127.0.0.1'
+            replay = getattr(self.server, 'replay', None) if can_choose_replay else None
+            matching_replay = replay and query.get('replay') == [replay.info['id']]
+            if path == '/api/replay/gps':
+                if matching_replay:
+                    samples = replay.lap_samples()
+                    self.send_json({'samples': samples, 'test_type': replay.test_type,
+                                    'events': replay.replay_events(samples)})
+                else:
+                    self.send_json({'error': 'Recording is unavailable'}, 404)
+                return
+            if matching_replay:
+                seconds = float(query.get('at', ['0'])[0])
+                if not math.isfinite(seconds) or seconds < 0:
+                    raise ValueError('Replay position must be a finite nonnegative time')
+                self.send_json(dict(replay.packet(seconds, track), replay=replay.info,
+                                    replay_picker=True, web_only=True, logging=False))
+                return
             now = time.monotonic()
             with logger.state_lock:
                 age_s = None
@@ -1051,22 +1460,34 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     payload['can']['last_age_s'] = None if last_can is None else max(0.0, now - last_can)
                 payload["age_s"] = age_s
                 payload["live_capture_age_s"] = live_capture_age_s
+                sample_age = live_capture_age_s if live_capture_age_s is not None else age_s
+                samples = tuple(logger.recent_binary_fields) if (
+                    track and payload['message_type'] == 'BINARY' and sample_age is not None and sample_age < .5
+                    and (payload['logging'] or payload['setup_streaming']) and payload['checksum_ok']) else ()
+                stream = logger.binary_stream_epoch
+            if track:
+                payload['track_can'] = track_can_view() if (payload.get('can') or {}).get('capturing') else {}
             payload["setup_streaming"] = logger.setup_stream_requested.is_set()
             payload["logging_requested"] = logger.logging_requested.is_set()
             payload['recording_busy'] = logger.recording_busy.is_set()
             payload["steering"] = logger.steering_reader.snapshot() if logger.steering_reader else {"enabled": False, "status": "disabled"}
+            if samples:
+                payload['dynamics'] = self.panel.track_dynamics(stream, samples, payload['steering'])
             payload["airspeed"] = payload["steering"].get("airspeed") or {"enabled": False, "status": "disabled"}
             payload["mass_flow"] = logger.mass_flow_reader.snapshot() if logger.mass_flow_reader else {"enabled": False, "status": "disabled"}
             payload["timing"] = logger.public_timing_snapshot()
             payload["run_metadata"] = logger.public_run_metadata_snapshot()
             cpu_temp_c = logger.cpu_temperature_c()
-            payload["web_only"] = logger.web_effective_settings.get("web_only", False)
+            payload["web_only"] = web_only
+            payload['replay_picker'] = can_choose_replay
             rpm = logger.engine_rpm_logging
             payload['readiness'] = run_readiness(payload, self.panel.storage_snapshot()['logs'],
                                                  rpm.readiness(now) if rpm else None,
                                                  bool((logger.web_effective_can_config or {}).get('enabled')))
             payload["cpu_temp_c"] = cpu_temp_c
             payload["cpu_temp_f"] = None if cpu_temp_c is None else cpu_temp_c * 9.0 / 5.0 + 32.0
+            if replay:
+                payload['replay'] = replay.info
             self.send_json(payload)
             return
 
@@ -1363,11 +1784,41 @@ class DashboardHandler(BaseHTTPRequestHandler):
             raise
         self.send_json({'ok': True, 'message': 'Imported saved files', 'import_id': directory.name}, 201)
 
+    def open_replay(self):
+        if not logger.web_effective_settings.get('web_only') or self.server.server_address[0] != '127.0.0.1':
+            raise RuntimeError('Choose replay files in the local bench dashboard')
+        if self.headers.get('Sec-Fetch-Site') == 'cross-site':
+            raise ValueError('Open the file from the local replay dashboard')
+        name = parse_qs(urlsplit(self.path).query).get('name', [''])[0]
+        if not name or Path(name).name != name or '\\' in name or Path(name).suffix.lower() != '.ld':
+            raise ValueError('Choose a MoTeC .ld file')
+        length = int(self.headers.get('Content-Length', '0'))
+        if not 0 < length <= MAX_UPLOAD:
+            raise ValueError('Replay file must be between 1 byte and 256 MiB')
+        if not self.server.replay_lock.acquire(blocking=False):
+            raise RuntimeError('A recording is already opening')
+        try:
+            with tempfile.TemporaryDirectory(prefix='srt-replay-') as directory:
+                path = Path(directory) / name
+                with path.open('wb') as stream:
+                    remaining = length
+                    while remaining:
+                        chunk = self.rfile.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            raise ValueError('Upload ended early')
+                        stream.write(chunk)
+                        remaining -= len(chunk)
+                replay = BenchReplay(path)
+            self.server.replay = replay
+        finally:
+            self.server.replay_lock.release()
+        self.send_json({'replay': replay.info})
+
     def settings_snapshot(self):
         parser = logger.settings_parser()
         fields = []
         for action in parser._actions:
-            if action.dest in ('help', 'config', 'web_only', 'data_dir', 'shutdown_command', 'auto_start'):
+            if action.dest in ('help', 'config', 'web_only', 'replay_ld', 'data_dir', 'shutdown_command', 'auto_start'):
                 continue
             fields.append({'name': action.dest, 'type': 'bool' if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction, argparse.BooleanOptionalAction)) else 'number' if action.type in (int, float) else 'text',
                            'integer': action.type is int, 'choices': action.choices, 'default': str(action.default) if isinstance(action.default, Path) else action.default,
@@ -1475,6 +1926,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_file(matches[relative], 'download' in parse_qs(urlsplit(self.path).query))
         elif path == '/api/settings':
             self.send_json(self.settings_snapshot())
+        elif path == '/api/vehicle_info':
+            self.send_json(self.panel.vehicle_info())
         elif path == '/api/can_mapping':
             self.send_json(self.panel.can_mapping_snapshot())
         elif path == '/api/can_mapping/download':
@@ -1568,6 +2021,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_json(self.panel.archives.cancel(path.split('/')[3]))
             elif path == '/api/import':
                 self.import_logs()
+            elif path == '/api/replay':
+                self.open_replay()
             elif re.fullmatch(r'/api/sessions/[a-f0-9]{24}/recover', path):
                 self.read_json_body()
                 self.send_json(self.panel.recover_run(path.split('/')[3]))
@@ -1583,6 +2038,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             elif path == '/api/settings':
                 with logger.acquisition_lock:
                     self.save_settings(self.read_json_body())
+            elif path == '/api/vehicle_info':
+                self.send_json(self.panel.save_vehicle_info(self.read_json_body()))
             elif path == '/api/config':
                 body = self.read_json_body()
                 logger.configure_timing(body)
@@ -1625,6 +2082,9 @@ def start_dashboard(host: str, port: int):
     server = ThreadingHTTPServer((host, port), DashboardHandler)
     directory = os.environ.get("SRT_DATA_DIR") or logger.web_effective_settings.get("data_dir") or Path.home() / "vn300_data"
     try:
+        replay_path = logger.web_effective_settings.get('replay_ld')
+        server.replay = BenchReplay(replay_path) if replay_path else None
+        server.replay_lock = threading.Lock()
         server.panel = PanelService(directory)
     except Exception:
         server.server_close()

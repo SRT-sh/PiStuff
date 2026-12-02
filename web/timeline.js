@@ -100,6 +100,9 @@
     function draw() {
       if (!data) return;
       if (graphs) {graphs.draw(data, cursor); $('timelineTime').textContent = `${cursor.toFixed(3)} s`; return;}
+      const style = getComputedStyle(document.documentElement);
+      const [labelColor, gridColor, plotColor, cursorColor] = ['--muted','--plot-grid','--plot-primary','--plot-reference']
+        .map(name => style.getPropertyValue(name).trim());
       for (const plot of plots) {
         const {canvas, channel, readout} = plot, points = data.series[channel.id] || [];
         const rect = canvas.getBoundingClientRect(), width = rect.width, height = 175;
@@ -113,11 +116,11 @@
         const [min, max] = domain(points, data.start_s, data.end_s);
         const x = t => left + (t - data.start_s) / (data.end_s - data.start_s) * (right - left);
         const y = v => bottom - (v - min) / (max - min) * (bottom - top);
-        ctx.font = '12px Arial, sans-serif'; ctx.lineWidth = 1; ctx.fillStyle = '#5e5e5e';
+        ctx.font = '12px Arial, sans-serif'; ctx.lineWidth = 1; ctx.fillStyle = labelColor;
         ctx.textAlign = 'right';
         for (let i = 0; i <= 2; i++) {
           const v = min + (max - min) * i / 2, py = y(v);
-          ctx.strokeStyle = '#e5e5df'; ctx.beginPath(); ctx.moveTo(left, py); ctx.lineTo(right, py); ctx.stroke();
+          ctx.strokeStyle = gridColor; ctx.beginPath(); ctx.moveTo(left, py); ctx.lineTo(right, py); ctx.stroke();
           ctx.fillText(format(v), left - 8, py + 4);
         }
         const ticks = width < 420 ? 2 : 4;
@@ -126,7 +129,7 @@
           ctx.textAlign = i === 0 ? 'left' : i === ticks ? 'right' : 'center'; ctx.fillText(format(t) + ' s', x(t), height - 12);
         }
         ctx.save(); ctx.beginPath(); ctx.rect(left, top, right - left, bottom - top); ctx.clip();
-        ctx.strokeStyle = '#841617'; ctx.lineWidth = 1.8; ctx.beginPath();
+        ctx.strokeStyle = plotColor; ctx.lineWidth = 1.8; ctx.beginPath();
         for (let i = 0; i < points.length; i++) {
           const p = points[i], next = points[i + 1];
           if (!Number.isFinite(p[1])) continue;
@@ -137,16 +140,17 @@
           if (next && Number.isFinite(next[1]) && next[0] - p[0] <= data.gap_s) ctx.lineTo(x(next[0]), y(next[1]));
         }
         ctx.stroke();
-        ctx.lineWidth = 1; ctx.strokeStyle = '#555'; ctx.setLineDash([3, 3]);
+        ctx.lineWidth = 1; ctx.strokeStyle = cursorColor; ctx.setLineDash([3, 3]);
         ctx.beginPath(); ctx.moveTo(x(cursor), top); ctx.lineTo(x(cursor), bottom); ctx.stroke(); ctx.setLineDash([]);
         const sample = sampleAt(points, cursor, data.gap_s);
-        if (sample) {ctx.fillStyle = '#841617'; ctx.beginPath(); ctx.arc(x(cursor), y(sample.value), 3, 0, Math.PI * 2); ctx.fill();}
+        if (sample) {ctx.fillStyle = plotColor; ctx.beginPath(); ctx.arc(x(cursor), y(sample.value), 3, 0, Math.PI * 2); ctx.fill();}
         ctx.restore();
         readout.textContent = sample ? `${format(sample.value)} ${channel.unit}${compact ? '' : ' · sample age ' + sample.age.toFixed(3) + ' s'}` : 'No fresh sample';
       }
       $('timelineTime').textContent = `${cursor.toFixed(3)} s`;
     }
     const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(draw) : null;
+    if (!graphs) window.addEventListener('srt-theme-change', draw);
     function selectTime(t) {cursor = Math.max(data.start_s, Math.min(data.end_s, t)); $('timelineCursor').value = cursor; draw();}
     function renderPlots() {
       observer?.disconnect(); plots = [];
@@ -182,7 +186,7 @@
         if (token !== revision) return;
         data = next; loadedSelection = nextSelection; renderPlots();
         if ($('timelineResolution')) $('timelineResolution').textContent = next.display;
-        status.textContent = `${loadedSelection.length} channels · ${start.toFixed(3)}–${end.toFixed(3)} s` + (compact ? '' : ' · one shared cursor. Values come from the reduced display samples; export uses all original samples.');
+        status.textContent = `${loadedSelection.length} channels · ${start.toFixed(3)}–${end.toFixed(3)} s`;
       } catch (error) {if (token === revision) {status.textContent = error.message; data = null; $('timelinePlots').replaceChildren();}}
       finally {if (token === revision) {busy(false); $('timelineExport').disabled = !data || !selected.size;}}
     }
@@ -258,12 +262,13 @@
       finally {if (token === revision) {busy(false); $('timelineExport').disabled = !data;}}
     };
     if (eligible.some(s => s.id === initialSession)) {session.value = initialSession; await loadRun();}
-    else if (!eligible.length) status.textContent = 'No finished recordings. Record a run or import saved session files.';
+    else status.textContent = eligible.length ? 'Choose a finished recording.' :
+      'No finished recordings. Record a run or import saved session files.';
     return {draw,
       getState: () => info ? {sessionName:info.session.name, channels:info.channels.filter(c => selected.has(c.id)).map(channelKey),
         files:[...new Set(info.channels.map(c => c.file))], start:Number($('timelineStart').value), end:Number($('timelineEnd').value),
         gap:Number($('timelineGap').value), cursor, ...(graphs ? {graphs:graphs.state()} : {})} : null,
-      destroy: () => {observer?.disconnect(); graphs?.destroy(); revision++; data = null; plots = [];}};
+      destroy: () => {observer?.disconnect(); graphs?.destroy(); if (!graphs) window.removeEventListener('srt-theme-change', draw); revision++; data = null; plots = [];}};
   }
   return {sampleAt, defaults, domain, queryFor, mount};
 });

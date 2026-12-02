@@ -3,42 +3,104 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SRT CSV to MoTeC</title>
+<style>/*__SHARED_CSS__*/</style>
 <style>
-:root{font-family:Arial,Helvetica,sans-serif;color:#232329;background:#f4f3f1;--red:#841617;--line:#dedbd7;--muted:#66656c}*{box-sizing:border-box}body{margin:0;border-top:5px solid var(--red)}main{max-width:850px;margin:48px auto;padding:0 24px 40px}h1{font-size:26px;letter-spacing:-.6px;margin:0 0 26px}button,input,select{font:inherit;font-size:14px;border:1px solid #c6c2bd;border-radius:5px;padding:10px 13px;color:inherit;background:white}button{cursor:pointer}button:hover{background:#f3f1ee}button:disabled{opacity:.45;cursor:default}.primary{background:var(--red);border-color:var(--red);color:white;font-weight:bold}.primary:hover{background:#681113}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--red);outline-offset:3px}.card{background:white;border:1px solid var(--line);border-radius:8px;padding:24px}.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}#drop{border:1px dashed #b8b3ac;border-radius:6px;text-align:center;padding:30px 16px;background:#faf9f7}#drop.over{border-color:var(--red);background:#fff2f2}#drop p{margin:12px 0 0;font-size:13px;color:var(--muted)}#filesList{list-style:none;padding:0;margin:14px 0 0;font-size:12px;color:var(--muted)}#filesList:empty{display:none}#filesList li{padding:5px 0;overflow-wrap:anywhere}#status{font-size:13px;line-height:1.5;margin:18px 0 0;overflow-wrap:anywhere;white-space:pre-line}#status:empty{display:none}#status.error{padding:12px;background:#fff0ef;border-left:3px solid var(--red);color:#791719}details{border-top:1px solid var(--line);margin-top:20px;padding-top:16px}summary{font-size:13px;cursor:pointer;color:#57555c}summary .badge{margin-left:10px;font-size:12px;color:var(--muted)}.export{margin-top:22px}.export button{width:100%;padding:13px}.hint{font-size:12px;line-height:1.5;color:var(--muted);margin:12px 0}label{display:block;font-size:12px;color:#57555c;margin:0 0 6px}input,select{width:100%;min-width:0}input[type=checkbox]{width:16px;height:16px;accent-color:var(--red);cursor:pointer;flex-shrink:0}.fields{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:14px 0}.fields.full{grid-template-columns:1fr}.settings h2{font-size:13px;margin:24px 0 12px}#filter{flex:1;min-width:120px}.all{display:flex;align-items:center;gap:6px;margin:0;white-space:nowrap}.tablewrap{max-height:420px;overflow:auto;margin-top:12px}table{width:100%;border-collapse:collapse;font-size:12px}th{position:sticky;top:0;background:#f4f3f1;text-align:left;font-weight:normal;padding:10px 7px;color:var(--muted)}td{padding:9px 7px;border-bottom:1px solid #eeece9;vertical-align:top}td:first-child,th:first-child{width:30px}td .original{display:block;max-width:220px;overflow-wrap:anywhere;line-height:1.4}td small{display:block;max-width:220px;font-size:10px;color:var(--muted);margin-top:4px;overflow-wrap:anywhere}td input[type=text]{min-width:100px;padding:7px;font-size:12px}td .unit{min-width:60px;max-width:85px}.empty{text-align:center;padding:24px}.secondary{margin-top:14px}#summary{font-size:12px;color:var(--muted);margin-top:12px}[hidden]{display:none!important}@media(max-width:600px){main{margin:28px auto;padding:0 16px 28px}.card{padding:18px}.fields{grid-template-columns:1fr}h1{font-size:23px}.tablewrap{max-height:340px}summary .badge{margin-left:5px}}
+.converter main { max-width: 1240px; }
+.converter main > h1 { margin-bottom: 14px; }
+.converter-layout { display: grid; grid-template-columns: minmax(295px, .8fr) minmax(0, 1.5fr); gap: 12px; align-items: start; }
+.converter-source { grid-column: 1; }
+.converter-channels { grid-column: 2; grid-row: 1 / span 2; }
+.converter-export { grid-column: 1; }
+#drop { padding: 12px; background: var(--soft); border: 1px dashed var(--control-line); border-radius: var(--radius); }
+#drop.over { border-color: var(--crimson); background: var(--selection); }
+#drop p, .hint { margin-top: 6px; font-size: 13px; color: var(--muted); }
+#filesList { list-style: none; padding: 0; margin: 8px 0 0; font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
+#filesList:empty { display: none; }
+#filesList li { padding: 5px 0; border-bottom: 1px solid var(--line); }
+#status { margin-top: 8px; white-space: pre-line; }
+#status.error { color: var(--danger); background: var(--danger-bg); border-color: #e3b9b8; }
+.converter-channels:has(#channelOptions:not([hidden])) .empty-intro { display: none; }
+#channelOptions > summary span { margin-left: 5px; font: 12px var(--mono); color: var(--muted); }
+.converter-filter { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+.converter-filter > input { flex: 1; width: auto; }
+.converter-filter label { display: flex; flex: none; align-items: center; gap: 5px; white-space: nowrap; }
+.converter-table { margin-top: 8px; max-height: 450px; border: 1px solid var(--line); }
+.converter-table table { min-width: 475px; font-size: 13px; }
+.converter-table th { position: sticky; top: 0; }
+.converter-table td { vertical-align: top; }
+.converter-table td:nth-child(2) { width: 44%; overflow-wrap: anywhere; }
+.converter-table td small { display: block; font: 11px/1.4 var(--mono); color: var(--muted); }
+.converter-table input[type="text"] { min-width: 110px; }
+.converter-table input.unit { min-width: 60px; max-width: 90px; }
+#summary { margin-top: 8px; font: 12px var(--mono); }
+#settings { margin-top: 10px; padding-top: 4px; border-top: 1px solid var(--line); }
+#settings h3 { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
+#settings .fields { margin: 8px 0; grid-template-columns: repeat(2,minmax(0,1fr)); }
+#settings .fields.full { grid-template-columns: minmax(0,1fr); }
+#settings .heading-actions { margin: 6px 0; }
+#demo { margin-top: 8px; }
+@media(max-width: 795px) {
+  .converter-layout { grid-template-columns: minmax(0,1fr); }
+  .converter-source, .converter-channels, .converter-export { grid-area: auto; }
+}
+@media(max-width: 530px) {
+  .converter-table table { min-width: 0; table-layout: fixed; }
+  .converter-table :is(th, td) { padding: 6px 4px; }
+  .converter-table th:first-child { width: 8%; }
+  .converter-table th:nth-child(2) { width: 39%; }
+  .converter-table th:last-child { width: 20%; }
+  .converter-table td:nth-child(2) { width: auto; }
+  .converter-table input:is([type="text"], .unit) { min-width: 0; padding-inline: 4px; font-size: 12px; }
+}
+@media(pointer:coarse) {
+  #choose, #convert { min-height: 44px; }
+}
 </style>
 </head>
-<body>
-<main>
+<body class="standalone converter">
+<a class="skip" href="#main">Skip to content</a>
+<header class="masthead"><span class="brand"><span>SOONER RACING TEAM</span><strong>Telemetry</strong></span><span>Offline tool</span></header>
+<main id="main" tabindex="-1">
 <h1>CSV to MoTeC i2 Pro</h1>
-<section class="card" aria-label="CSV converter">
-<div id="drop"><button id="choose" class="primary">Choose CSVs</button><p>or drop files from one recording here</p><input type="file" id="files" accept=".csv,text/csv" multiple hidden></div>
+<div class="converter-layout">
+<section class="panel converter-source" aria-labelledby="sourceHeading">
+<h2 id="sourceHeading">Source recordings</h2>
+<div id="drop"><button id="choose" type="button">Choose CSVs</button><p>Or drop CSV files from one recording here.</p><input type="file" id="files" accept=".csv,text/csv" multiple hidden></div>
 <ul id="filesList"></ul>
-<div id="status" role="status" aria-live="polite"></div>
-<details id="channelOptions" hidden><summary>Select channels to export <span id="count" class="badge">No channels loaded</span></summary>
-<p class="hint">Only checked channels are exported. Unit edits change labels only.</p>
-<div class="row"><input id="filter" aria-label="Filter channels" placeholder="Search channels"><label class="all"><input id="all" type="checkbox"> Select shown</label></div>
-<div class="tablewrap"><table><thead><tr><th></th><th>Source</th><th>Export name</th><th>Unit</th></tr></thead><tbody id="channels"></tbody></table></div><div id="summary"></div>
+<div id="status" class="notice" role="status"></div>
+</section>
+<section class="panel converter-channels" aria-labelledby="exportChannelsHeading">
+<h2 id="exportChannelsHeading">Export channels</h2>
+<p class="empty-intro empty">Choose source files to inspect their channels, units and recorded time ranges.</p>
+<details id="channelOptions" hidden><summary>Select channels to export <span id="count">No channels loaded</span></summary>
+<p class="hint">Unit edits change the label. Values retain their source units.</p>
+<div class="converter-filter"><input id="filter" type="search" aria-label="Filter channels" placeholder="Search channels"><label><input id="all" type="checkbox"> Select shown</label></div>
+<div class="table-scroll converter-table" role="region" aria-label="Channels to export" tabindex="0"><table><thead><tr><th scope="col"><span class="sr-only">Include</span></th><th scope="col">Source</th><th scope="col">Export name</th><th scope="col">Unit</th></tr></thead><tbody id="channels"></tbody></table></div><div id="summary"></div>
 </details>
-<div class="export"><button id="convert" class="primary" disabled>Download LD file</button></div>
+</section>
+<section class="panel converter-export" aria-labelledby="exportHeading">
+<h2 id="exportHeading">MoTeC export</h2>
+<button id="convert" type="button" disabled>Download LD file</button>
 <details id="settings" class="settings"><summary>Advanced settings</summary>
-<h2>Export</h2>
-<div class="fields"><div><label for="start">Start (s)</label><input id="start" type="number" step="any"></div><div><label for="end">End (s)</label><input id="end" type="number" step="any"></div></div>
-<button id="common" disabled>Use common time range</button>
-<div class="fields"><div><label for="hz">Rate (Hz)</label><input id="hz" type="number" min="1" max="1000" step="1" value="100"></div><div><label for="gap">Maximum gap (s)</label><input id="gap" type="number" min="0.001" step="any" value="2"></div></div>
+<h3>Export</h3>
+<div class="form fields"><div><label for="start">Start (s)</label><input id="start" type="number" step="any"></div><div><label for="end">End (s)</label><input id="end" type="number" step="any"></div></div>
+<button class="secondary" id="common" disabled>Use common time range</button>
+<div class="form fields"><div><label for="hz">Rate (Hz)</label><input id="hz" type="number" min="1" max="1000" step="1" value="100"></div><div><label for="gap">Maximum gap (s)</label><input id="gap" type="number" min="0.001" step="any" value="2"></div></div>
 <label for="method">Between samples</label><select id="method"><option value="linear">Linear interpolation</option><option value="hold">Hold previous sample</option></select>
-<div class="fields full"><div><label for="filename">Filename</label><input id="filename" value="telemetry.ld"></div></div>
-<button id="notes" disabled>Download conversion notes</button>
-<h2>CAN decoder</h2>
-<p id="decoderLabel" class="hint">Default: motec_can_signal_map.csv (bundled)</p><div class="row"><button id="chooseDecoder">Upload custom decoder</button><button id="defaultDecoder" disabled>Use default decoder</button></div><input id="decoderFile" type="file" accept=".csv,text/csv" hidden>
-<h2>Time column</h2>
-<div class="fields"><div><label for="clock">Column name</label><input id="clock" placeholder="Automatic"></div><div><label for="timeScale">Units</label><select id="timeScale"><option value="auto">Automatic</option><option value="1">Seconds</option><option value="0.001">Milliseconds</option><option value="0.000001">Microseconds</option><option value="0.000000001">Nanoseconds</option></select></div></div>
-<button id="inspect" disabled>Read channels</button>
-<h2>Recording details</h2>
-<div class="fields"><div><label for="date">Date</label><input id="date" type="date"></div><div><label for="time">Time</label><input id="time" type="time" step="1" value="00:00:00"></div></div>
-<div class="fields"><div><label for="driver">Driver</label><input id="driver" maxlength="64"></div><div><label for="vehicle">Vehicle</label><input id="vehicle" maxlength="64"></div><div><label for="venue">Venue</label><input id="venue" maxlength="64"></div><div><label for="comment">Comment</label><input id="comment" maxlength="64" value="SRT CSV import"></div></div>
+<div class="form fields full"><div><label for="filename">Filename</label><input id="filename" value="telemetry.ld"></div></div>
+<button class="secondary" id="notes" disabled>Download conversion notes</button>
+<h3>CAN decoder</h3>
+<p id="decoderLabel" class="hint">Default: motec_can_signal_map.csv (bundled)</p><div class="heading-actions"><button class="secondary" id="chooseDecoder">Upload custom decoder</button><button class="secondary" id="defaultDecoder" disabled>Use default decoder</button></div><input id="decoderFile" type="file" accept=".csv,text/csv" hidden>
+<h3>Time column</h3>
+<div class="form fields"><div><label for="clock">Column name</label><input id="clock" placeholder="Automatic"></div><div><label for="timeScale">Units</label><select id="timeScale"><option value="auto">Automatic</option><option value="1">Seconds</option><option value="0.001">Milliseconds</option><option value="0.000001">Microseconds</option><option value="0.000000001">Nanoseconds</option></select></div></div>
+<button class="secondary" id="inspect" disabled>Read channels</button>
+<h3>Recording details</h3>
+<div class="form fields"><div><label for="date">Date</label><input id="date" type="date"></div><div><label for="time">Time</label><input id="time" type="time" step="1" value="00:00:00"></div></div>
+<div class="form fields"><div><label for="driver">Driver</label><input id="driver" maxlength="64"></div><div><label for="vehicle">Vehicle</label><input id="vehicle" maxlength="64"></div><div><label for="venue">Venue</label><input id="venue" maxlength="64"></div><div><label for="comment">Comment</label><input id="comment" maxlength="64" value="SRT CSV import"></div></div>
 <button id="demo" class="secondary">Try sample data</button>
 </details>
 </section>
+</div>
 </main>
 <script id="converterWorker" type="text/plain">
 self.CSVReader = (() => {const module = {exports:{}};

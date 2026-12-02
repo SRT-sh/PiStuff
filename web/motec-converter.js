@@ -239,21 +239,28 @@
     if (value.length > length) throw new Error(`${label} exceeds ${length} characters.`);
     for (let i = 0; i < value.length; i++) view.setUint8(offset+i, value.charCodeAt(i));
   }
+  function needsFloat64(name) {
+    return /(?:latitude|longitude)(?:[ _]*(?:deg|degrees))?\s*(?:\[.*\]|\(.*\))?$/i.test(name)
+      || /(?:_ns|Tow_s)$/i.test(name);
+  }
   function writeLD(channels, metadata = {}) {
     if (!channels.length) throw new Error('Select at least one channel.');
-    const used = new Set(); let values = 0;
-    for (const c of channels) {
+    const used = new Set(); let values = 0, bytes = 0;
+    const sizes = channels.map(c => {
+      const size = c.values instanceof Float64Array || needsFloat64(c.name) ? 8 : 4;
       if (!c.name || ascii(c.name) !== c.name || c.name.length > 32 || used.has(c.name.toLowerCase())) throw new Error('Channel names must be unique ASCII text, 1–32 characters.');
       used.add(c.name.toLowerCase());
       if (ascii(c.unit) !== c.unit || c.unit.length > 12) throw new Error(`${c.name}: units must be ASCII text up to 12 characters.`);
       if (!Number.isInteger(c.hz) || c.hz < 1 || c.hz > 1000 || !c.values.length) throw new Error('Sample rate must be an integer from 1–1000 Hz.');
       values += c.values.length;
+      bytes += c.values.length * size;
       if (values > LIMITS.outputValues) throw new Error('Output exceeds ten million samples. Reduce channels, duration or rate.');
-      for (const v of c.values) if (typeof v !== 'number' || (!Number.isNaN(v) && (!Number.isFinite(v) || Math.abs(v) > 3.4028234663852886e38))) throw new Error(`${c.name}: invalid or overflowing sample.`);
-    }
+      for (const v of c.values) if (typeof v !== 'number' || (!Number.isNaN(v) && (!Number.isFinite(v) || (size === 4 && Math.abs(v) > 3.4028234663852886e38)))) throw new Error(`${c.name}: invalid or overflowing sample.`);
+      return size;
+    });
     // LD v1 legacy header (1762 bytes), event block (1154), linked channel headers (124).
     const header = 1762, event = 1154, record = 124, metaStart = header + event, dataStart = metaStart + channels.length * record;
-    const buffer = new ArrayBuffer(dataStart + values * 4), d = new DataView(buffer);
+    const buffer = new ArrayBuffer(dataStart + bytes), d = new DataView(buffer);
     const u16 = (o,v) => d.setUint16(o,v,true), u32 = (o,v) => d.setUint32(o,v,true);
     u32(0,0x40); u32(8,metaStart); u32(12,dataStart); u32(36,header);
     // Keep the reference writer's device identifier and Pro field together.
@@ -271,12 +278,17 @@
     textField(d,header+128,1024,metadata.details || 'Imported numeric CSV data. Source time origin recorded in companion conversion notes.','Details');
     let dp = dataStart;
     channels.forEach((c,i) => {
-      const p = metaStart+i*record;
+      const p = metaStart+i*record, size = sizes[i];
       u32(p,i ? p-record : 0); u32(p+4,i+1 < channels.length ? p+record : 0); u32(p+8,dp); u32(p+12,c.values.length);
-      u16(p+16,0x2ee1+i); u16(p+18,7); u16(p+20,4); u16(p+22,c.hz); u16(p+26,1); u16(p+28,1);
+      u16(p+16,0x2ee1+i); u16(p+18,size === 8 ? 8 : 7); u16(p+20,size); u16(p+22,c.hz); u16(p+26,1); u16(p+28,1);
       textField(d,p+32,32,c.name,'Channel name'); textField(d,p+64,8,'C'+(i+1),'Short name'); textField(d,p+72,12,c.unit,'Unit');
       // Quiet NaN preserves a missing sample without inventing a measured value.
-      for (const value of c.values) {if (Number.isNaN(value)) u32(dp,0x7fc00000); else d.setFloat32(dp,value,true); dp += 4;}
+      for (const value of c.values) {
+        if (size === 8) d.setFloat64(dp,value,true);
+        else if (Number.isNaN(value)) u32(dp,0x7fc00000);
+        else d.setFloat32(dp,value,true);
+        dp += size;
+      }
     });
     return buffer;
   }
@@ -306,7 +318,10 @@
     let missing = 0;
     const missingByChannel = new Map();
     const output = chosen.map(c => {
-      const points = series.get(c.id), values = new Float32Array(count); let pos = -1, channelMissing = 0;
+      const points = series.get(c.id), channel = lookup.get(c.id);
+      const wide = needsFloat64(channel.original) || needsFloat64(c.name);
+      const values = wide ? new Float64Array(count) : new Float32Array(count);
+      let pos = -1, channelMissing = 0;
       for (let i = 0; i < count; i++) {
         const t = start+i/hz;
         while (pos+1 < points.length && points[pos+1][0] <= t+1e-8) pos++;
@@ -320,14 +335,14 @@
       missingByChannel.set(c.id,channelMissing);
       return {name:c.name, unit:c.unit, hz, values};
     });
-    const metadata = {...options.metadata, details:`CSV conversion. Source time origin ${start} s. ${hz} Hz, ${options.method}, max gap ${gap} s. Missing samples: ${missing} (float32 NaN). Sources: ${inspection.files.join(', ')}`.slice(0,1024)};
+    const metadata = {...options.metadata, details:`CSV conversion. Source time origin ${start} s. ${hz} Hz, ${options.method}, max gap ${gap} s. Missing samples: ${missing} (NaN). Sources: ${inspection.files.join(', ')}`.slice(0,1024)};
     const buffer = writeLD(output,metadata);
     return {buffer, report:{sources:inspection.files, ignored_sources:inspection.ignoredFiles, source_start_s:start, source_end_s:start+(count-1)/hz, output_time_origin_s:0,
-      requested_end_s:end, hz, samples_per_channel:count, method:options.method, max_gap_s:gap, format:'legacy LD / float32',
+      requested_end_s:end, hz, samples_per_channel:count, method:options.method, max_gap_s:gap, format:'legacy LD / IEEE-754',
       writer_profile:'ldparser ADL compatibility header (device identifier 0x1f44, Pro field 0xc81a4)',
-      missing_samples:missing, missing_encoding:'IEEE-754 float32 quiet NaN',
+      missing_samples:missing, missing_encoding:'IEEE-754 quiet NaN',
       decoder:inspection.decoder,
-      channels:chosen.map(c => ({source:lookup.get(c.id).original, file:inspection.files[lookup.get(c.id).source], name:c.name, unit:c.unit, missing_samples:missingByChannel.get(c.id),
+      channels:chosen.map((c, i) => ({source:lookup.get(c.id).original, file:inspection.files[lookup.get(c.id).source], name:c.name, unit:c.unit, storage:output[i].values instanceof Float64Array ? 'float64' : 'float32', missing_samples:missingByChannel.get(c.id),
         ...(lookup.get(c.id).canID ? {can_id:lookup.get(c.id).canID,extended:lookup.get(c.id).extended,multiplexer:lookup.get(c.id).multiplexer} : {})})),
       metadata, verification:'Binary structure and numeric round trip tested. Native i2 Pro opening must be checked on the target installation.'}};
   }

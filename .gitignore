@@ -10,21 +10,8 @@ Thumbs.db
 config/steering_calibration.json
 config/airspeed_calibration.json
 config/can_profile.json
+config/vehicle_dynamics.json
 data/
 .venv/
 archive/build/
 archive/work/
-
-# Local telemetry and reports
-/archive/analysis_output/
-/archive/folder_import_output/
-/archive/lap_smoke_output/
-/archive/serial_samples/
-/archive/output/
-/output/
-/outputs/
-*.ld
-*.ldx
-*.blf
-VN300_*.csv
-VN300_*.bin

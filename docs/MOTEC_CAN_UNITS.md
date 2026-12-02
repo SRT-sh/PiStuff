@@ -71,7 +71,7 @@ The source document's VCS comments provide a useful independent check: 0.1 Hz/co
 
 References checked on 17 October 2026:
 
-- Team's **MoTeC M1 Build CAN Reference**: exact source arithmetic, comments, field definitions and custom-message exceptions.
+- User's **MoTeC M1 Build CAN Reference**, corresponding to `archive/output/MoTeC_M1_CAN_Reference.docx`: exact source arithmetic, comments, field definitions and custom-message exceptions.
 - [MoTeC GPRP Pro CAN template v5](https://moteconline.motec.com.au/ResourceDownload/DownloadPayload?ResourceTypeName=CAN%20Template%20dbc&ResourceName=M1%20GPRP%20Pro&Version=00.00.05.00): display quantities including RPM, percent, °C, kPa, mg, µL, litres, millimetres, runtime, logging usage and knock threshold.
 - [MoTeC General 0x640 CAN template v6](https://moteconline.motec.com.au/ResourceDownload/DownloadPayload?ResourceTypeName=CAN%20Template%20dbc&ResourceName=M1%20General%200x640&Version=00.00.06.00), [General 0x650 v6](https://moteconline.motec.com.au/ResourceDownload/DownloadPayload?ResourceTypeName=CAN%20Template%20dbc&ResourceName=M1%20General%200x650&Version=00.00.06.00): additional quantity/unit cross-checks; not substituted for this ECU's layout.
 - [MoTeC GPRP configuration manual](https://assets.motec.com.au/strapi/M1_GPRP_Configuration_Manual_fcfd0c1d18.pdf), page 19: paddle position sensor calibration is displacement per volt, confirming a travel quantity rather than voltage.

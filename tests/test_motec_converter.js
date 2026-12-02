@@ -21,11 +21,12 @@ function readLD(buffer) {
   const count=d.getUint32(86,true);
   while(p) {
     assert.ok(p+124<=buffer.byteLength); assert.equal(d.getUint32(p,true),prev);
-    assert.equal(d.getUint16(p+18,true),7);assert.equal(d.getUint16(p+20,true),4);
+    const size=d.getUint16(p+20,true);
+    assert.ok(size===4 || size===8);assert.equal(d.getUint16(p+18,true),size===8?8:7);
     assert.equal(d.getInt16(p+24,true),0);assert.equal(d.getInt16(p+26,true),1);assert.equal(d.getInt16(p+28,true),1);assert.equal(d.getInt16(p+30,true),0);
     const n=d.getUint32(p+12,true),dp=d.getUint32(p+8,true);
-    assert.ok(dp+n*4<=buffer.byteLength);
-    channels.push({name:readText(d,p+32,32),unit:readText(d,p+72,12),hz:d.getUint16(p+22,true),values:Array.from({length:n},(_,i)=>d.getFloat32(dp+i*4,true))});
+    assert.ok(dp+n*size<=buffer.byteLength);
+    channels.push({name:readText(d,p+32,32),unit:readText(d,p+72,12),hz:d.getUint16(p+22,true),values:Array.from({length:n},(_,i)=>size===8?d.getFloat64(dp+i*size,true):d.getFloat32(dp+i*size,true))});
     prev=p;p=d.getUint32(p+4,true);assert.ok(channels.length<=count);
   }
   assert.equal(channels.length,count);return channels;
@@ -53,6 +54,10 @@ async function run() {
   assert.ok(outside.report.missing_samples>0);
   const smallGap=await converter.convert(m,{...options,gap:.01});
   assert.ok(smallGap.report.missing_samples>0);
+  const gps=await converter.inspect([file('gps.csv','Time,GPS Longitude [deg],Speed_mph\n0,-97.123456781,1\n1,-97.123456789,2\n')]);
+  const gpsOutput=await converter.convert(gps,{...options,channels:gps.channels,start:0,end:1,hz:1,gap:2});
+  assert.deepEqual(readLD(gpsOutput.buffer).map(c=>c.values),[[-97.123456781,-97.123456789],[1,2]]);
+  assert.deepEqual(gpsOutput.report.channels.map(c=>c.storage),['float64','float32']);
   await assert.rejects(converter.convert(m,{...options,hz:10.5}),/integer rate/);
   await assert.rejects(converter.convert(m,{...options,end:1000000}),/ten million/);
   await assert.rejects(converter.convert(m,{...options,channels:[chosen[0],chosen[0]]}),/duplicates/);

@@ -1,15 +1,13 @@
-const traceView=SRTTrace.createView({traceCanvas:document.getElementById('trackPlot'),speedCanvas:document.getElementById('plot'),tooltip:document.getElementById('traceTooltip'),readout:document.getElementById('traceReadout')});
 const ids=['start_lat1','start_lon1','start_lat2','start_lon2','finish_lat1','finish_lon1','finish_lat2','finish_lon2','min_speed_mph','min_gap_s'];
 const metadataIds=['driver','test_type','course','test_location','car_config','tire_compound','cold_fl_psi','cold_fr_psi','cold_rl_psi','cold_rr_psi','brake_bias','aero_config','valid_run','notes'];
 const steeringIds=['raw_left','raw_center','raw_right','left_angle_deg','right_angle_deg'];
-let setupStreamActive=false;
+let setupStreamActive=false, setupStreamBusy=false;
 let latestSteering=null, steeringLogging=false, steeringCalibrationLoaded=false;
-function fmt(v,n=2){return Number.isFinite(v)?v.toFixed(n):'--'}
-function timeFmt(v){if(!Number.isFinite(v))return'--'; const m=Math.floor(v/60),s=v-m*60; return m?`${m}:${s.toFixed(3).padStart(6,'0')}`:s.toFixed(3)}
-function deltaFmt(v){if(v===null||v===undefined||!Number.isFinite(v))return'--'; return (v>=0?'+':'')+v.toFixed(3)}
+function fmt(v,n=2){return Number.isFinite(v)?v.toFixed(n):'—'}
+function timeFmt(v){if(!Number.isFinite(v))return'—'; const m=Math.floor(v/60),s=v-m*60; return m?`${m}:${s.toFixed(3).padStart(6,'0')}`:s.toFixed(3)}
+function deltaFmt(v){if(v===null||v===undefined||!Number.isFinite(v))return'—'; return (v>=0?'+':'')+v.toFixed(3)}
 function setModeClass(){document.getElementById('setupPanel').className='panel '+document.getElementById('mode').value}
 document.getElementById('mode').addEventListener('change',setModeClass); setModeClass();
-function drawTrack(t,d){traceView.update(t,d)}
 function configPayload(){const p={mode:document.getElementById('mode').value}; ids.forEach(id=>p[id]=Number(document.getElementById(id).value)); return p}
 function metadataPayload(){const p={}; metadataIds.forEach(id=>p[id]=document.getElementById(id).value); return p}
 function setTimingSaveStatus(text,state=''){const el=document.getElementById('timingConfigSaveStatus'); el.textContent=text; el.className='save-status '+state}
@@ -33,43 +31,54 @@ document.getElementById('saveSteeringCalibration').onclick=async()=>{
 metadataIds.forEach(id=>document.getElementById(id).addEventListener('input',()=>setMetadataSaveStatus('Unsaved metadata changes','dirty')));
 document.getElementById('saveConfig').onclick=async()=>{
  const btn=document.getElementById('saveConfig'); btn.disabled=true; setTimingSaveStatus('Saving timing setup...','saving');
- try{const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(configPayload())}); const d=await r.json(); if(!r.ok){setTimingSaveStatus(d.error||'Timing setup save failed','error'); alert(d.error||'Config failed')} else {fillConfig((d.timing&&d.timing.config)||d.config); setTimingSaveStatus('Timing setup saved','saved')}}
- catch(e){setTimingSaveStatus('Timing setup save failed','error'); alert('Config failed')}
+ try{const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(configPayload())}); const d=await r.json(); if(!r.ok){setTimingSaveStatus(d.error||'Timing setup save failed','error')} else {fillConfig((d.timing&&d.timing.config)||d.config); setTimingSaveStatus('Timing setup saved','saved')}}
+ catch(e){setTimingSaveStatus('Timing setup save failed','error')}
  finally{btn.disabled=false}
 };
-document.getElementById('resetTiming').onclick=async()=>{await fetch('/api/reset_timing',{method:'POST'}); setTimingSaveStatus('Timing laps reset','saved')};
+document.getElementById('resetTiming').onclick=async()=>{
+ try{await api('/api/reset_timing',{});setTimingSaveStatus('Timing laps reset','saved');}
+ catch(e){setTimingSaveStatus(e.message,'error');}
+};
 document.getElementById('setupStream').onclick=async()=>{
- const btn=document.getElementById('setupStream'), enable=!setupStreamActive; btn.disabled=true; btn.textContent=enable?'Starting...':'Stopping...';
- try{const r=await fetch('/api/setup_stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:enable})}); const d=await r.json(); if(!r.ok)alert(d.error||'Setup stream failed'); else setupStreamActive=!!d.setup_streaming}
- catch(e){alert('Setup stream failed')}
- finally{btn.textContent=setupStreamActive?'Stop stream':'Start stream'; btn.disabled=false}
+ const btn=$('setupStream'), enable=!setupStreamActive;
+ if(setupStreamBusy)return;
+ setupStreamBusy=true;
+ btn.disabled=true;
+ writeText(btn,enable?'Starting…':'Stopping…');
+ controlFeedback('');
+ try {
+  const d=await api('/api/setup_stream',{enabled:enable},{timeout:5000});
+  setupStreamActive=!!d.setup_streaming;
+ } catch(e) {
+  controlFeedback(e.name==='AbortError'?'Stream request timed out. Check the logger state.':e.message,'danger');
+ } finally {
+  setupStreamBusy=false;
+  writeText(btn,setupStreamActive?'Stop stream':'Start stream');
+  btn.disabled=!lastPacket||captureBusy(lastPacket);
+ }
 };
 document.getElementById('saveRunMetadata').onclick=async()=>{
  const btn=document.getElementById('saveRunMetadata'); btn.disabled=true; setMetadataSaveStatus('Saving metadata...','saving');
- try{const r=await fetch('/api/run_metadata',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(metadataPayload())}); const d=await r.json(); if(!r.ok){setMetadataSaveStatus(d.error||'Metadata save failed','error'); alert(d.error||'Metadata failed')} else {fillRunMetadata(d); setMetadataSaveStatus(`Saved for ${d.next_run_id||'next run'}`,'saved')}}
+ try{const r=await fetch('/api/run_metadata',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(metadataPayload())}); const d=await r.json(); if(!r.ok){setMetadataSaveStatus(d.error||'Metadata save failed','error')} else {fillRunMetadata(d); setMetadataSaveStatus(`Saved for ${d.next_run_id||'next run'}`,'saved')}}
  catch(e){setMetadataSaveStatus('Metadata save failed','error'); alert('Metadata failed')}
  finally{btn.disabled=false}
 };
 function fillConfig(cfg){if(!cfg||!cfg.mode)return; document.getElementById('mode').value=cfg.mode; setModeClass(); const s=cfg.start_line||{},f=cfg.finish_line||{};
- [['start_lat1',s.lat1],['start_lon1',s.lon1],['start_lat2',s.lat2],['start_lon2',s.lon2],['finish_lat1',f.lat1],['finish_lon1',f.lon1],['finish_lat2',f.lat2],['finish_lon2',f.lon2],['min_speed_mph',cfg.min_speed_mph],['min_gap_s',cfg.min_gap_s]].forEach(([id,v])=>{if(v!==undefined&&v!==null)document.getElementById(id).value=v}); if(typeof gateEditor!=='undefined')gateEditor.restore()}
+ [['start_lat1',s.lat1],['start_lon1',s.lon1],['start_lat2',s.lat2],['start_lon2',s.lon2],['finish_lat1',f.lat1],['finish_lon1',f.lon1],['finish_lat2',f.lat2],['finish_lon2',f.lon2],['min_speed_mph',cfg.min_speed_mph],['min_gap_s',cfg.min_gap_s]].forEach(([id,v])=>{if(v!==undefined&&v!==null)document.getElementById(id).value=v}); gateEditor?.restore()}
 async function loadConfig(){try{const d=await (await fetch('/api/config')).json(); fillConfig(d.config)}catch(e){}}
 function fillRunMetadata(d){const m=(d&&d.metadata)||{}; metadataIds.forEach(id=>{if(m[id]!==undefined&&m[id]!==null)document.getElementById(id).value=m[id]}); document.getElementById('nextRun').textContent=d.next_run_id||'--'}
 async function loadRunMetadata(){try{const d=await (await fetch('/api/run_metadata')).json(); fillRunMetadata(d)}catch(e){}}
-document.getElementById('editRunInfo').onclick=()=>{
- const form=document.getElementById('runInfo'), button=document.getElementById('editRunInfo');
- form.hidden=!form.hidden; button.setAttribute('aria-expanded',String(!form.hidden));
-};
 let logControlBusy=false, logRequested=false;
 let trackCompletedCount=0;
 function updateTrackLayout(d){
- const t=d.timing||{}, age=d.live_capture_age_s??d.age_s;
+ const t=d.timing||{}, age=packetAge(d);
  const timing=document.getElementById('timingStatus');
- timing.textContent=t.configured?(t.status||''):'Timing gates aren’t configured. Set them in Timing setup.';
- timing.className='track-timing-status'+(t.configured?'':' needs-setup'); timing.hidden=!timing.textContent;
+ writeText(timing,t.configured?(t.status||''):'Timing gates are unset. Open Timing setup to configure them.');
+ tone(timing,t.configured?'neutral':'caution'); timing.hidden=!timing.textContent;
  const count=(t.completed||[]).length, completed=document.getElementById('completedRuns');
  if(!count&&trackCompletedCount)completed.open=false; else if(count&&!trackCompletedCount)completed.open=true;
  trackCompletedCount=count;
- document.getElementById('completedSummary').textContent=count?`${count} completed`:'No completed runs yet';
+ writeText($('completedSummary'),count?`${count} completed`:'No completed runs yet');
  document.getElementById('completedTable').hidden=!count;
  const faults=[];
  if(['error','write error','low disk space'].includes(d.log_health)&&!d.log_write_error)faults.push(`Log: ${d.log_health}`);
@@ -79,101 +88,116 @@ function updateTrackLayout(d){
  if(d.capture_queue_full_events)faults.push(`${d.capture_queue_full_events} queue full events`);
  if(d.capture_queue_age_s>=.25)faults.push(`VN300 backlog · ${fmt(d.capture_queue_age_s,2)} s`);
  const fault=document.getElementById('trackFaults');
- const text=faults.join(' · '); if(fault.textContent!==text)fault.textContent=text; fault.hidden=!text;
- const alertCount=faults.length+Number(!!(d.warning||d.log_write_error)), health=document.getElementById('trackHealth');
- health.textContent=alertCount?`${alertCount} ${alertCount===1?'alert':'alerts'}`:Number.isFinite(age)&&age<2?('Receiving'+(d.binary_effective_hz>0?` · ${fmt(d.binary_effective_hz,1)} Hz`:'')):(d.logging||d.setup_streaming)?'Waiting for sensor data':'Idle';
- health.className='track-disclosure-status'+(alertCount?' bad':'');
- const readiness=d.readiness, runReady=document.getElementById('runReadiness');
- if(readiness){
-  const title={ready:'Ready to record',check:'Check before recording',bench:'Bench mode'}[readiness.state];
-  const label=d.logging?'Recording sensors':title;
-  const summary=[label,...readiness.issues,...readiness.notes].filter(Boolean).join(' · ');
-  if(runReady.textContent!==summary)runReady.textContent=summary;
-  runReady.className='track-timing-status'+(readiness.state==='check'?' needs-setup':'');
- }
+ const text=faults.join(' · '); writeText(fault,text); fault.hidden=!text;
+ renderReadiness($('runReadiness'),d);
 }
 function showLogControl(requested){
  logRequested=!!requested;
- const btn=document.getElementById('logControl');
- btn.textContent=logRequested?'Stop Log':'Start Log';
+ const btn=$('logControl');
+ writeText(btn,logRequested?'Stop Log':'Start Log');
+ btn.classList.toggle('stop-log',logRequested);
  btn.disabled=logControlBusy;
 }
 document.getElementById('logControl').onclick=async()=>{
  if(logControlBusy)return;
- logControlBusy=true; document.getElementById('logControl').disabled=true;
- const message=document.getElementById('logControlStatus');
- const enabled=!logRequested, controller=new AbortController();
- const timeout=setTimeout(()=>controller.abort(),5000);
- message.textContent=enabled?'Requesting start...':'Requesting stop...';
+ const button=$('logControl'), enabled=!logRequested;
+ logControlBusy=true;
+ button.disabled=true;
+ controlFeedback(enabled?'Requesting recording…':'Requesting stop…');
  try{
-  const r=await fetch('/api/logging',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled}),signal:controller.signal});
-  const d=await r.json(); if(!r.ok)throw new Error(d.error||'Log request failed');
-  showLogControl(d.logging_requested);
-  message.textContent=d.logging_requested?'Start requested':'Stop requested; finishing files';
- }catch(e){message.textContent=e.name==='AbortError'?'Request timed out; check logging status':e.message}
- finally{clearTimeout(timeout); logControlBusy=false;}
-};
-async function tick(){
- const started=performance.now(),controller=new AbortController();
- const timeout=setTimeout(()=>controller.abort(),2000);
- try{const r=await fetch('/api/latest',{cache:'no-store',signal:controller.signal}); if(!r.ok)throw new Error('Telemetry request failed'); const d=await r.json(); const f=d.fields||{},t=d.timing||{};
- if(d.warning==='Logging to pi local fallback, not flash drive')d.warning=null;
- if(typeof updateSharedState==='function')updateSharedState(d);
- const st=document.getElementById('status'); st.textContent=d.status; st.className='pill '+(d.logging?'on':'off');
- if(!logControlBusy)showLogControl(d.logging_requested);
- setupStreamActive=!!d.setup_streaming; const setupBtn=document.getElementById('setupStream'); setupBtn.textContent=setupStreamActive?'Stop stream':'Start stream'; setupBtn.disabled=!!d.logging;
- updateTrackLayout(d);
- document.getElementById('speed').textContent=fmt(f.Speed_mph,1)+' mph'; document.getElementById('longG').textContent=fmt(f.Longitudinal_G,2)+' g'; document.getElementById('latG').textContent=fmt(f.Lateral_G,2)+' g'; document.getElementById('lapCount').textContent=String(t.lap_count||0);
- document.getElementById('currentTime').textContent=timeFmt(t.current_elapsed_s); document.getElementById('bestTime').textContent=timeFmt(t.best_lap_s);
- const deltaEl=document.getElementById('deltaTime'); deltaEl.className='value';
- if(t.live_delta_error){deltaEl.textContent=t.live_delta_error; deltaEl.className='value small bad'} else {deltaEl.textContent=t.live_delta_available?deltaFmt(t.live_delta_s):'--'}
- document.getElementById('gps').textContent=(fmt(f.Latitude_deg,5)+', '+fmt(f.Longitude_deg,5));
- document.getElementById('streamHz').textContent=fmt(d.binary_effective_hz,1);
- document.getElementById('streamQueue').textContent=fmt((d.capture_queue_age_s||0)*1000,0);
- document.getElementById('streamAge').textContent=fmt(d.live_capture_age_s??d.age_s,2);
- document.getElementById('streamErrors').textContent=`CRC ${d.binary_crc_errors||0} · gaps ${d.binary_time_gaps||0} · reconnects ${d.vn300_disconnects||0}`;
- document.getElementById('streamErrors').className='health-errors'+((d.binary_crc_errors||d.binary_time_gaps||d.capture_queue_full_events)?' bad':'');
- document.getElementById('stream').title=`Queue depth ${d.capture_queue_depth||0} · peak delay ${fmt((d.capture_peak_age_s||0)*1000,0)} ms · ${d.binary_packets||0} binary packets`;
- document.getElementById('logHealth').textContent=`${d.log_health||'unknown'} · ${d.log_destination||'No log device'}`;
- document.getElementById('cpuTemp').textContent=Number.isFinite(d.cpu_temp_c)?`${fmt(d.cpu_temp_c,1)} °C`:'--';
- const steering=d.steering||{};
- latestSteering=steering; steeringLogging=!!d.logging; if(!steeringCalibrationLoaded&&steering.calibration)fillSteeringCalibration(steering.calibration);
- document.querySelectorAll('.steering-capture').forEach(btn=>btn.disabled=!steering.enabled||steeringLogging);
- document.getElementById('saveSteeringCalibration').disabled=!steering.enabled||steeringLogging;
- document.getElementById('laps').innerHTML=(t.completed||[]).slice().reverse().map(l=>`<tr><td>${l.number}</td><td>${typeof esc==='function'?esc(l.type):l.type}</td><td>${timeFmt(l.duration_s)}</td><td>${deltaFmt(l.delta_to_best_s)}</td><td class="${l.warning?'bad':''}">${typeof esc==='function'?esc(l.warning||''):l.warning||''}</td></tr>`).join('');
- if(d.run_metadata&&d.run_metadata.next_run_id) document.getElementById('nextRun').textContent=d.run_metadata.next_run_id;
- drawTrack(t,d);
+  const d=await api('/api/logging',{enabled},{timeout:5000});
+  logRequested=!!d.logging_requested;
+  controlFeedback(logRequested?'Start requested. Waiting for the logger.':'Stop requested. The logger will finish saving.');
  }catch(e){
-  if(typeof sharedOffline==='function')sharedOffline();
-  document.getElementById('status').textContent='offline';document.getElementById('logControl').disabled=true;
-  const health=document.getElementById('trackHealth');health.textContent='Panel offline';health.className='track-disclosure-status bad';
-  const fault=document.getElementById('trackFaults');fault.textContent='Panel offline. Live readings may be outdated.';fault.hidden=false;
+  controlFeedback(e.name==='AbortError'?'Log request timed out. Check the logger state.':e.message,'danger');
+ }finally{
+  logControlBusy=false;
+  showLogControl(logRequested);
+  button.disabled=!lastPacket;
  }
- finally{clearTimeout(timeout); setTimeout(tick,Math.max(0,250-(performance.now()-started)));}
-}
-loadConfig(); loadRunMetadata(); tick();
+};
 
-// Shared shell and real session / analysis / setup pages. No build step or remote assets.
 const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const routes = {
- track:'Track', sensors:'Sensors', sessions:'Sessions', timeline:'Timeline', analysis:'Analysis',
- models:'Models', setup:'Setup'
+ live:'Live telemetry', track:'Vehicle Dynamics', sensors:'Sensors', sessions:'Sessions', timeline:'Timeline',
+ analysis:'Analysis', models:'Models', setup:'Setup', 'vehicle-info':'Vehicle Info'
 };
-let page = location.pathname.split('/')[1] || 'track';
-if(page==='live')page='track';
-if (!routes[page]) page = 'track';
+const path = location.pathname.split('/')[1];
+const page = Object.hasOwn(routes,path) ? path : 'live';
 document.querySelectorAll('[data-page]').forEach(el => el.hidden = el.dataset.page !== page);
 document.querySelector(`[data-route="${page}"]`).setAttribute('aria-current','page');
-$('main').setAttribute('aria-label',routes[page]);
 document.title = `${routes[page]} · Sooner Racing Team`;
+
+if(page==='live'||page==='track'){
+ const form=$('runInfo'), button=$(page==='live'?'liveEditRunInfo':'editRunInfo');
+ $(page==='live'?'liveRunHeader':'trackRunHeader').after(form);
+ button.onclick=()=>{
+  form.hidden=!form.hidden;
+  button.setAttribute('aria-expanded',String(!form.hidden));
+ };
+}
+const lapTiming=page==='track'?new SRTLapTiming.LapTiming():null;
+let replayAutoLapCleared=false;
+const traceView=page==='track'?SRTTrace.createView({
+ traceCanvas:$('trackPlot'),tooltip:$('traceTooltip'),readout:$('traceReadout'),
+ windowLabel:$('traceWindow'),referenceKey:$('traceReferenceKey'),onLapPoint:pickLapPoint,
+ onCancelPick:()=>showLapPicker(false),onReplayPoint:seekReplayPoint
+}):null;
+function showLapPicker(enabled, message=enabled?'Choose a moving point on the trace. Use the arrow keys and Enter to select with the keyboard.':''){
+ const button=$('tracePickLap'), notice=$('traceLapNotice');
+ button.setAttribute('aria-pressed',String(enabled));
+ traceView?.setPicking(enabled);
+ writeText(notice,message);
+ notice.hidden=!message;
+}
+function pickLapPoint(point,east,north){
+ const gate=point&&SRTLapTiming.makeGate(point,east,north);
+ if(!gate){showLapPicker(true,'Choose a moving point with a clear direction of travel.');return;}
+ lapTiming.setGate(gate);
+ if(lastPacket?.replaying&&replayLapScan?.id===lastPacket.replay?.id&&replayLapScan.samples?.length){
+  replayAutoLapCleared=false;
+  replayLapScan.manualTiming=SRTLapTiming.scanReplayLaps(replayLapScan.samples,replayLapScan.testType,gate);
+  renderReplayTimeline(lastPacket.replay,lastPacket.replay_position_s);
+  showLapPicker(false,'Lap point applied to this replay.');
+ }else showLapPicker(false,'Lap point set for this tab. Timing starts at the next crossing.');
+ if(lastPacket)renderTrack(lastPacket);
+}
+if(traceView){
+ $('tracePickLap').onclick=()=>{
+  const enabled=$('tracePickLap').getAttribute('aria-pressed')!=='true';
+  showLapPicker(enabled);
+  if(enabled)$('trackPlot').focus();
+ };
+ $('traceClearLap').onclick=()=>{
+  if(lastPacket?.replaying){
+   if(!lapTiming.gate)replayAutoLapCleared=true;
+   if(replayLapScan?.id===lastPacket.replay?.id)replayLapScan.manualTiming=null;
+   renderReplayTimeline(lastPacket.replay,lastPacket.replay_position_s);
+  }
+  lapTiming.reset();
+  showLapPicker(false);
+  if(lastPacket)renderTrack(lastPacket);
+ };
+}
+const gateEditor=page==='setup'?SRTGates.createEditor({onDirty:()=>setTimingSaveStatus('Unsaved gate changes','dirty')}):null;
+const themeToggle=$('themeToggle'), themeRoot=document.documentElement;
+themeToggle.setAttribute('aria-pressed',String(themeRoot.dataset.theme==='light'));
+themeToggle.onclick=()=>{
+ const theme=themeRoot.dataset.theme==='light'?'dark':'light';
+ themeRoot.dataset.theme=theme;
+ themeToggle.setAttribute('aria-pressed',String(theme==='light'));
+ try{localStorage.setItem('srt-theme',theme);}catch{}
+ window.dispatchEvent(new Event('srt-theme-change'));
+};
+
 let library = {sessions:[],inputs:[]}, commands = {}, lastJobRender = '', savedSelection = new Set(), openedReports = {};
 let sessionCaptureBusy = false, recoveringSession = null;
 try { savedSelection = new Set(JSON.parse(localStorage.getItem('srt-sessions') || '[]')); } catch(e) {}
 const initialSession = new URLSearchParams(location.search).get('session');
 if(initialSession) savedSelection.add(initialSession);
 function rememberSelection(){try{localStorage.setItem('srt-sessions',JSON.stringify([...savedSelection]));}catch(e){}}
-function notice(message){$('pageNotice').textContent=message; $('pageNotice').hidden=!message;}
+function notice(message){const el=$('pageNotice');writeText(el,message);tone(el,'danger');el.hidden=!message;}
 async function api(url, body, options={}){
  const controller=new AbortController(); const timer=setTimeout(()=>controller.abort(),options.timeout||15000);
  try {
@@ -183,26 +207,561 @@ async function api(url, body, options={}){
 }
 const archiveDownloads = SRTDownloads.create({api, panel:$('archivePanel'), heading:$('archiveHeading'), progress:$('archiveProgress'), status:$('archiveStatus'), currentFile:$('archiveFile'), ready:$('archiveReady'), cancel:$('archiveCancel'), startAll:$('downloadAll'), list:$('sessionList')});
 function bytes(n){return n>=1024*1024?`${(n/1024/1024).toFixed(1)} MiB`:n>=1024?`${(n/1024).toFixed(1)} KiB`:`${n} B`;}
-function updateSharedState(d){
- const age=d.live_capture_age_s??d.age_s, fresh=Number.isFinite(age)&&age<2;
- $('connectionState').textContent=fresh?'Sensors online':Number.isFinite(age)?'Sensor data stale':'Panel online · no sensor data';
- $('connectionDot').className='status-dot'+(fresh?' online':'');
- const m=d.logging?(d.active_run_metadata||d.run_metadata?.metadata||{}):(d.run_metadata?.metadata||{});
- $('globalDriver').textContent=m.driver||'Unassigned';
- $('globalRun').textContent=d.logging?(d.session||'Starting'):(d.run_metadata?.next_run_id||'—').replace('VN300_','');
- $('globalStorage').className=(d.log_write_error||['error','low disk space'].includes(d.log_health))?'bad':'';
- if(d.web_only){$('connectionState').textContent=fresh?'Bench · simulated data':'Bench · hardware off';$('storageLabel').textContent='System storage';}
- gateEditor.update(d);
- const busy=!!(d.logging||d.logging_requested||d.recording_busy);
+const SAMPLE_LIMIT_SECONDS=2;
+const trackInstruments=page==='track'?SRTTrackInstruments.create(document,SAMPLE_LIMIT_SECONDS):null;
+let lastPacket=null, lastLapsHTML='', lastCaptureState='';
+const replayKey='srt-replay';
+const replayControl=$('replayControl'), replayPosition=$('replayPosition');
+const replayInput=$('replayInput'), replayLoadStatus=$('replayLoadStatus');
+const replayChoose=$('replayChoose');
+const replayPlay=$('replayPlay'), replayPrevious=$('replayPreviousLap'), replayNext=$('replayNextLap');
+const replayWorkspace=['live','track','sensors'].includes(page);
+let replayAnchor=null, replaySelection=0, showingReplay=null, replayLapScan=null, replayMarks=null;
+let replayScrubPlaying=null, resetReplayTrace=false, tickTimer, ticking=false;
+try{
+ const saved=JSON.parse(sessionStorage.getItem(replayKey));
+ if(saved?.id&&Number.isFinite(saved.position))replayAnchor=saved;
+ else if(saved?.id&&Number.isFinite(saved.at))replayAnchor={id:saved.id, position:saved.startPosition??0,
+  at:Number.isFinite(saved.startPosition)?null:saved.at, playing:true};
+}catch{}
+function saveReplayAnchor(){
+ try{
+  if(replayAnchor)sessionStorage.setItem(replayKey,JSON.stringify(replayAnchor));
+  else sessionStorage.removeItem(replayKey);
+ }catch{}
+}
+function replayPlayhead(){
+ return replayAnchor.position+(replayAnchor.playing&&Number.isFinite(replayAnchor.at)?Math.max(0,Date.now()-replayAnchor.at)/1000:0);
+}
+function wakeTelemetry(){
+ if(ticking)return;
+ clearTimeout(tickTimer);
+ tickTimer=setTimeout(tick,0);
+}
+function setReplay(position,{replay=lastPacket?.replay,playing=true,seek=true}={}){
+ const id=replay?.id;
+ const active=id&&Number.isFinite(position);
+ if(seek){
+  if(replayAnchor?.id===id)lapTiming?.reset(true);
+  resetReplayTrace=true;
+  trackInstruments?.resetDynamics();
+ }
+ if(!active&&id&&replayLapScan?.id===id){
+  replayLapScan.manualTiming=null;
+  replayAutoLapCleared=false;
+ }
+ replayAnchor=active?{id,position,playing,at:!seek&&replayLapScan?.id===id?Date.now():null}:null;
+ replaySelection++;
+ saveReplayAnchor();
+ if(replay)renderReplayTimeline(replay,active?position:0);
+ wakeTelemetry();
+}
+replayChoose.onclick=()=>replayInput.click();
+replayInput.onchange=async()=>{
+ const file=replayInput.files[0];
+ if(!file)return;
+ replayChoose.disabled=true;
+ writeText(replayLoadStatus,'Opening '+file.name+'…');
+ tone(replayLoadStatus,'neutral');
+ try{
+  const {replay}=await api('/api/replay?name='+encodeURIComponent(file.name),undefined,{method:'POST',body:file,timeout:120000});
+  setReplay(0,{replay});
+  writeText(replayLoadStatus,'Scanning recording…');
+ }catch(error){
+  writeText(replayLoadStatus,error.message||'Unable to open the recording');
+  tone(replayLoadStatus,'danger');
+ }finally{
+  replayInput.value='';
+  replayChoose.disabled=false;
+ }
+};
+function replayClock(seconds){
+ const hundredths=Math.round(seconds*100);
+ return clockText(hundredths/100)+'.'+String(hundredths%100).padStart(2,'0');
+}
+function paintReplayPosition(position,duration){
+ const value=replayClock(position)+' / '+replayClock(duration);
+ replayPosition.value=position;
+ replayPosition.style.setProperty('--replay-progress',`${duration?100*position/duration:0}%`);
+ replayPosition.setAttribute('aria-valuetext',value);
+ writeText($('replayTime'),value);
+}
+function selectedReplayTiming(replayId){
+ if(replayAutoLapCleared||replayLapScan?.id!==replayId)return null;
+ return replayLapScan.manualTiming||replayLapScan.timing;
+}
+function replayFrameAt(position,replay){
+ return Math.min(replay.duration_s,Math.max(0,Math.ceil(position*replay.hz-1e-7)/replay.hz));
+}
+function replayLapLabel(lap){
+ return lap.type==='Lap'?`Lap ${lap.number}`:`Lap ${lap.number} · ${lap.result.type}`;
+}
+function replayLapTargets(replay,position,timing=selectedReplayTiming(replay.id)){
+ const laps=timing?.laps||[];
+ const active=timing?.lapAt(position);
+ const next=laps.find(lap=>replayFrameAt(lap.start.time,replay)>position);
+ const previous=active?laps[active.number-2]:laps.findLast(lap=>replayFrameAt(lap.start.time,replay)<position);
+ return {active,next,previous};
+}
+function replayEventLabel(event){
+ if(event.kind==='speed')return `Top speed · ${fmt(event.speed_mph,1)} mph`;
+ return `${event.kind==='gps'?'GPS signal gap':'Stopped'} · ${fmt(event.duration_s,1)} s`;
+}
+function paintReplayMarkers(replay,timing){
+ const analysis=replayLapScan?.id===replay.id?replayLapScan:null;
+ if(replayMarks?.id===replay.id&&replayMarks.analysis===analysis&&replayMarks.timing===timing)return;
+ const laps=timing?.laps||[], duration=replay.duration_s;
+ const lapMarks=laps.map(lap=>({at:lap.start.time, duration:lap.end.time-lap.start.time,
+  label:replayLapLabel(lap), number:lap.number, kind:'lap'}));
+ const stops=(analysis?.events||[]).filter(event=>event.kind==='stop').map((event,i)=>({
+  at:event.at,duration:event.duration_s,label:'Stopped',number:i+1,kind:'stop'}));
+ const events=(analysis?.events||[]).filter(event=>event.kind!=='stop').map(event=>({
+  at:event.at,duration:event.duration_s||0,label:replayEventLabel(event),kind:event.kind}));
+ const percent=time=>duration?100*time/duration:0;
+ const boxes=marks=>marks.map(mark=>{
+  const elapsed=mark.duration<60?`${fmt(mark.duration,mark.kind==='lap'?3:1)} s`:replayClock(mark.duration);
+  const detail=mark.number?`${mark.label} · ${elapsed}`:mark.label;
+  const label=esc(`${detail} · starts at ${replayClock(mark.at)}`);
+  return `<button type="button" class="replay-block" data-kind="${mark.kind}"${mark.number?` data-${mark.kind}="${mark.number}"`:''} data-position="${mark.at}" style="--mark:${percent(mark.at)}%;--length:${percent(mark.duration)}%" title="${label}" aria-label="Jump to ${label}"></button>`;
+ }).join('');
+ for(const [name,marks] of [['Lap',lapMarks],['Stop',stops],['Event',events]]){
+  $('replay'+name+'Lane').hidden=!marks.length;
+  $('replay'+name+'Marks').innerHTML=boxes(marks);
+ }
+ const intervals=[1,2,5,10,15,30,60,120,300,600,900,1800,3600,7200,10800];
+ const step=intervals.find(interval=>interval>=duration/4);
+ const labels=[0];
+ for(let time=step;time<=duration-step*.4;time+=step)labels.push(time);
+ if(duration)labels.push(duration);
+ $('replayScale').innerHTML=labels.map(time=>`<span style="--mark:${duration?100*time/duration:0}%">${clockText(time)}</span>`).join('');
+ replayMarks={id:replay.id,analysis,timing,stops,active:null,stopped:null};
+}
+function renderReplayTimeline(replay,position){
+ const {duration_s:duration}=replay;
+ const activeReplay=replayAnchor?.id===replay.id;
+ const playing=activeReplay&&replayAnchor.playing&&position<duration;
+ writeText($('replayFile'),replay.name);
+ $('replayFile').title=replay.name;
+ replayControl.hidden=!activeReplay;
+ replayPosition.max=duration;
+ replayPosition.step=1/replay.hz;
+ replayPosition.disabled=duration===0;
+ replayPlay.disabled=duration===0&&activeReplay;
+ writeText(replayPlay,duration===0?'Show frame':playing?'Pause':activeReplay&&position>=duration?'Restart':'Play');
+ paintReplayPosition(position,duration);
+ const timing=selectedReplayTiming(replay.id);
+ paintReplayMarkers(replay,timing);
+ const {active,next,previous}=replayLapTargets(replay,position,timing);
+ replayPrevious.disabled=!previous;
+ replayNext.disabled=!next;
+ const laps=timing?.laps||[];
+ let status='';
+ if(active)status=replayLapLabel(active);
+ else if(laps.length)status=position<laps[0].start.time?'Before first lap':next?'Between laps':'After last lap';
+ else if(replayLapScan?.id===replay.id&&!replayAutoLapCleared&&!replayLapScan.failed){
+  status=replayLapScan.samples.length?'No laps detected':'GPS unavailable for lap timing';
+ }
+ const stop=activeReplay&&replayMarks.stops.findLast(mark=>mark.at<=position);
+ const stopped=stop&&position<replayFrameAt(stop.at+stop.duration,replay)?stop.number:null;
+ writeText($('replayLapStatus'),stopped?[status,'Stopped'].filter(Boolean).join(' · '):status);
+ const number=active?.number??null;
+ if(replayMarks.active!==number){
+  $('replayLapMarks').querySelector('[aria-current]')?.removeAttribute('aria-current');
+  if(number)$('replayLapMarks').querySelector(`[data-lap="${number}"]`)?.setAttribute('aria-current','true');
+  replayMarks.active=number;
+ }
+ if(replayMarks.stopped!==stopped){
+  $('replayStopMarks').querySelector('[aria-current]')?.removeAttribute('aria-current');
+  if(stopped)$('replayStopMarks').querySelector(`[data-stop="${stopped}"]`)?.setAttribute('aria-current','true');
+  replayMarks.stopped=stopped;
+ }
+}
+function isReplayPlaying(replay){
+ return !!replay&&replayAnchor?.id===replay.id&&replayAnchor.playing&&replayPlayhead()<replay.duration_s;
+}
+function seekReplay(position,playing=replayScrubPlaying===null&&isReplayPlaying(lastPacket?.replay)){
+ const replay=lastPacket?.replay;
+ if(replay&&Number.isFinite(position))setReplay(replayFrameAt(position,replay),{replay,playing});
+}
+function seekReplayPoint(elapsed,start){
+ if(!lastPacket?.replaying||!Number.isFinite(elapsed))return;
+ const {replay,replay_position_s:position}=lastPacket;
+ const lap=selectedReplayTiming(replay.id)?.lapAt(position);
+ if(!lap||lap.start.time!==start)return;
+ // The finish crossing belongs to the next lap when both share a boundary.
+ const lastFrame=replayFrameAt(lap.end.time,replay)-1/replay.hz;
+ seekReplay(Math.max(lap.start.time,Math.min(start+elapsed,lastFrame)));
+}
+replayControl.onclick=()=>setReplay(null);
+replayPlay.onclick=()=>{
+ const replay=lastPacket?.replay;
+ if(!replay)return;
+ const active=replayAnchor?.id===replay.id, position=active?replayPlayhead():0;
+ if(!active||position>=replay.duration_s){
+  if(replayLapScan?.id===replay.id&&replayLapScan.failed)replayLapScan=null;
+  const start=active?0:Number(new URLSearchParams(location.search).get('replayStart'))||0;
+  seekReplay(start,true);
+ }else setReplay(position,{playing:!replayAnchor.playing,seek:false});
+};
+replayPosition.onpointerdown=()=>{
+ replayScrubPlaying=isReplayPlaying(lastPacket?.replay);
+ if(replayScrubPlaying)setReplay(Number(replayPosition.value),{playing:false,seek:false});
+};
+replayPosition.oninput=()=>seekReplay(replayPosition.valueAsNumber);
+function finishReplayScrub(){
+ const resume=replayScrubPlaying;
+ replayScrubPlaying=null;
+ if(resume&&replayAnchor&&!replayAnchor.playing)setReplay(replayAnchor.position,{playing:true,seek:false});
+}
+replayPosition.onchange=finishReplayScrub;
+replayPosition.onpointerup=finishReplayScrub;
+replayPosition.onpointercancel=finishReplayScrub;
+for(const [button,direction] of [[replayPrevious,'previous'],[replayNext,'next']])button.onclick=()=>{
+ const replay=lastPacket?.replay;
+ if(!replay)return;
+ const lap=replayLapTargets(replay,Number(replayPosition.value))[direction];
+ if(lap)seekReplay(lap.start.time);
+};
+for(const id of ['replayLapMarks','replayStopMarks','replayEventMarks'])$(id).onclick=event=>{
+ const marker=event.target.closest('button[data-position]');
+ if(marker)seekReplay(Number(marker.dataset.position),id==='replayEventMarks'?undefined:true);
+};
+const liveRows=new Map([...document.querySelectorAll('[data-channel]')].map(row=>[
+ row.dataset.channel,{number:row.querySelector('.live-number'),sample:row.querySelector('.live-sample')}
+]));
+const recordingLocks=document.querySelectorAll('#settingsForm button,#airForm button');
+const steeringControls=document.querySelectorAll('.steering-capture,#saveSteeringCalibration');
+
+function writeText(el,value){
+ if(el.textContent!==value)el.textContent=value;
+}
+function tone(el,value){
+ if(el.dataset.tone!==value)el.dataset.tone=value;
+}
+function controlFeedback(message,kind='neutral'){
+ const el=$('logControlStatus');
+ writeText(el,message);
+ tone(el,kind);
+}
+function captureBusy(d){
+ return !!(d.logging||d.logging_requested||d.recording_busy);
+}
+function packetAge(d){
+ return d.live_capture_age_s??d.age_s;
+}
+function vnSampleState(d){
+ const age=packetAge(d), status=d.vn300_status||'';
+ if(status.startsWith('disconnected'))return 'Disconnected';
+ if(d.status==='finalizing LD'||!d.logging&&!d.setup_streaming)return 'Inactive';
+ if(!Number.isFinite(age))return 'Waiting';
+ if(age>=SAMPLE_LIMIT_SECONDS)return 'Stale';
+ if(d.checksum_ok===false||d.fields?.Checksum_OK===false)return 'Invalid';
+ return 'Live';
+}
+function deviceSampleState(device,active=true){
+ if(!device)return 'Unavailable';
+ if(device.enabled===false)return 'Disabled';
+ const status=device.status||'';
+ if(status.startsWith('disconnected'))return 'Disconnected';
+ if(status==='crc_error')return 'Invalid';
+ if(/error|fault/.test(status))return 'Error';
+ if(!active||status==='stopped'||status==='idle')return 'Inactive';
+ if(status==='stale'||device.last_age_s>=SAMPLE_LIMIT_SECONDS)return 'Stale';
+ if(status==='warming_up')return 'Warming up';
+ if(!Number.isFinite(device.last_age_s)||status!=='online')return 'Waiting';
+ return 'Live';
+}
+function sampleTone(state){
+ if(['Live','Receiving','Ready','Writing','Healthy'].includes(state))return 'positive';
+ if(['Disconnected','Offline','Invalid','Error'].includes(state))return 'danger';
+ if(['Stale','Waiting','Warming up','Low storage'].includes(state))return 'caution';
+ return 'neutral';
+}
+function paintSample(el,state,title='',kind=sampleTone(state)){
+ writeText(el,state);
+ tone(el,kind);
+ if(el.title!==title)el.title=title;
+}
+function paintChannel(key,value,state,precision){
+ const row=liveRows.get(key);
+ if(state==='Live'&&!Number.isFinite(value))state='Unavailable';
+ writeText(row.number,state==='Live'?value.toFixed(precision):'—');
+ paintSample(row.sample,state);
+}
+function renderReadiness(el,d){
+ const ready=d.readiness;
+ if(!ready||d.replaying){el.hidden=true;return;}
+ const notes=[...(ready.issues||[]),...(ready.notes||[])];
+ const name={ready:'Ready to record',check:'Check before recording',bench:'Bench mode'}[ready.state];
+ const text=d.logging&&!notes.length?'':[
+  d.logging&&ready.state!=='bench'?'Recording check':name,...notes
+ ].filter(Boolean).join(' · ');
+ writeText(el,text);
+ tone(el,ready.state==='check'?'caution':ready.state==='ready'?'positive':'neutral');
+ el.hidden=!text;
+}
+function clockText(seconds){
+ const total=Math.floor(seconds), h=Math.floor(total/3600), m=Math.floor(total/60)%60;
+ return (h?h+':'+String(m).padStart(2,'0'):String(m))+':'+String(total%60).padStart(2,'0');
+}
+function renderCapture(d){
+ const saving=d.status==='finalizing LD'||(!d.logging_requested&&d.recording_busy&&!d.logging);
+ const failed=!!d.log_write_error||d.log_health==='low disk space'||/error/.test(d.status||'');
+ const replay=d.replay&&replayAnchor?.id===d.replay.id;
+ const ended=replay&&replayPlayhead()>=d.replay.duration_s;
+ const label=replay?(ended?'Replay finished':replayAnchor.playing?'Replay active':'Replay paused'):saving?'Saving recording':d.logging?'Recording':d.logging_requested?'Start pending':
+  failed?'Logger error':d.setup_streaming?'Streaming':'Idle';
+ const state=$('status'), clock=$('recordingElapsed');
+ writeText(state,label);
+ tone(state,replay?'caution':d.logging&&!saving?'recording':failed?'danger':saving||d.logging_requested&&!d.logging?'caution':d.setup_streaming?'positive':'neutral');
+ const elapsed=d.fields?.Pi_Elapsed_Time_s??d.fields?.Sample_Time_s??d.last_binary_sensor_time_s;
+ const hasTime=Number.isFinite(elapsed)&&elapsed>=0;
+ const lastSample=saving||vnSampleState(d)!=='Live';
+ clock.hidden=!(d.logging||saving);
+ writeText(clock,hasTime?clockText(elapsed):'—:—');
+ clock.classList.toggle('last-sample',lastSample);
+ const title=lastSample?'Recorded time at the last sample':'Elapsed recording time on the VN300 sample clock';
+ if(clock.title!==title){
+  clock.title=title;
+  clock.setAttribute('aria-label',title);
+ }
+ if(lastCaptureState&&lastCaptureState!==label&&$('logControlStatus').dataset.tone!=='danger')controlFeedback('');
+ lastCaptureState=label;
+}
+function renderRunIdentity(d,run,driver,label){
+ const m=d.logging?(d.active_run_metadata||d.run_metadata?.metadata):(d.run_metadata?.metadata);
+ writeText(label,d.logging?'Run':'Next run');
+ writeText(run,(d.logging?d.session:d.run_metadata?.next_run_id)||'—');
+ writeText(driver,m?.driver||'Unassigned');
+}
+function renderLive(d){
+ const vn=vnSampleState(d), f=d.fields||{};
+ const steering=deviceSampleState(d.steering), air=deviceSampleState(d.airspeed);
+ let flow=deviceSampleState(d.mass_flow);
+ if(flow==='Live'&&d.mass_flow.sample_status!=='ok')flow='Invalid';
+ const can=deviceSampleState(d.can,d.can?.capturing??!!(d.logging||d.setup_streaming));
+ paintChannel('speed',f.Speed_mph,vn,1);
+ paintChannel('long',f.Longitudinal_G,vn,2);
+ paintChannel('lat',f.Lateral_G,vn,2);
+ paintChannel('yaw',f.Imu_AngularRate_Z_rps??f.Common_AngularRate_Z_rps??f.Common_Imu_Gyro_Z_rps??f.Gyro_Z_rps,vn,3);
+ paintChannel('sats',f.NumSats??f.Gnss1NumSats,vn,0);
+ paintChannel('steering',d.steering?.angle_deg,steering,1);
+ paintChannel('airspeed',d.airspeed?.speed_mph,air,1);
+ paintChannel('flow',d.mass_flow?.air_slm,flow,2);
+ const hz=Number.isFinite(d.binary_effective_hz)?' · '+fmt(d.binary_effective_hz,1)+' Hz':'';
+ paintSample($('imuState'),vn==='Live'?'Receiving'+hz:vn,d.vn300_status||'',sampleTone(vn));
+ const canLabel=can!=='Live'?can:d.can.decoded_frames>0?'Receiving · decoded':'Receiving';
+ paintSample($('canState'),canLabel,d.can?.status||'',sampleTone(can));
+ paintSample($('arduinoState'),steering);
+ paintSample($('flowState'),flow,d.mass_flow?.sample_status||'');
+ const log=d.log_write_error||d.log_health==='write error'?'Error':({'low disk space':'Low storage', writing:'Writing', ready:'Ready',
+  healthy:'Healthy', idle:'Idle', 'no device':'Unavailable', initializing:'Checking', opening:'Opening'})[d.log_health]||'Unavailable';
+ paintSample($('liveLogHealth'),log);
+ $('liveDestinationRow').hidden=!d.log_destination;
+ writeText($('liveLogDestination'),d.log_destination||'');
+ writeText($('liveCpu'),Number.isFinite(d.cpu_temp_c)?`${fmt(d.cpu_temp_c,1)} °C`:'Unavailable');
+ renderRunIdentity(d,$('liveRun'),$('liveDriver'),$('liveRunLabel'));
+ renderReadiness($('liveReadiness'),d);
+}
+function renderTrack(d){
+ const f=d.fields||{}, sample=vnSampleState(d), live=sample==='Live';
+ const canState=deviceSampleState(d.can,d.can?.capturing??false);
+ const gear=d.track_can?.gear;
+ const alignedGear=canState==='Live'&&Number.isInteger(gear?.value)&&Number.isFinite(gear.age_s)&&
+  gear.age_s>=0&&Math.abs(gear.age_s-packetAge(d))<=.6?gear.value:undefined;
+ let t=d.timing||{};
+ if(lapTiming&&(d.replaying||lapTiming.gate||!t.configured)){
+  const prepared=d.replaying?selectedReplayTiming(d.replay?.id):null;
+  const local=prepared?prepared.at(d.replay_position_s,f):!d.replaying||lapTiming.gate?lapTiming.update(d,live,alignedGear):null;
+  if(local)t={...local,recent_trace:local.current_trace?.length?undefined:t.recent_trace,
+   replay_trace:prepared?.lapAt(d.replay_position_s)?.trace};
+  else{
+   const status=replayAutoLapCleared?'Lap point cleared':
+    replayLapScan?.failed?'Could not scan recording for laps':'No repeated circuit found in recording';
+   t={...t,lap_count:0,status};
+  }
+ }
+ $('traceClearLap').hidden=!t.lap_gate||(!d.replaying&&!lapTiming?.gate);
+ updateTrackLayout({...d,timing:t});
+ const trackSample=live&&!Number.isFinite(f.Speed_mph)?'Unavailable':sample;
+ const signals=d.track_can||{};
+ const readings=[['speed',{state:trackSample,value:live?f.Speed_mph:undefined},1,'mph'],
+  ['trackEngineRpm',SRTTrackInstruments.decodedSignal(signals.engineRpm,canState,SAMPLE_LIMIT_SECONDS),0,'rpm','engineRpm','Engine RPM'],
+  ['trackCoolantTemp',SRTTrackInstruments.decodedSignal(signals.coolantTemp,canState,SAMPLE_LIMIT_SECONDS),0,'°C','coolantTemp','Engine coolant']];
+ for(const [id,{state,value},places,unit,key,label] of readings){
+  const el=$(id);
+  writeText(el,state==='Live'?fmt(value,places)+' '+unit:'—');
+  if(el.title!==state)el.title=state;
+  trackInstruments?.warn(id,state==='Live'?null:key?SRTTrackInstruments.canWarning(d,key,label,state):
+   SRTTrackInstruments.vnWarning('ground speed',state,d.replaying,Object.hasOwn(f,'Speed_mph')));
+ }
+ paintSample($('trackSample'),d.replaying?'VN300 replay':trackSample==='Live'?'VN300 live':trackSample,'',sampleTone(trackSample));
+ writeText($('trackLapLabel'),d.replaying?'Completed laps':'Lap/Run');
+ writeText($('lapCount'),Number.isFinite(t.lap_count)?String(t.lap_count):'—');
+ writeText($('currentTime'),live?timeFmt(t.current_elapsed_s):'—');
+ writeText($('bestTime'),timeFmt(t.best_lap_s));
+ const delta=$('deltaTime');
+ const deltaError=live&&t.live_delta_error;
+ const difference=live&&t.live_delta_available&&Number.isFinite(t.live_delta_s)?Number(t.live_delta_s.toFixed(3)):0;
+ writeText(delta,live?(deltaError||(t.live_delta_available?deltaFmt(t.live_delta_s):'—')):'—');
+ delta.classList.toggle('small',!!deltaError);
+ tone(delta,deltaError||difference>0?'danger':difference<0?'positive':'neutral');
+ const laps=(t.completed||[]).slice().reverse().map(l=>`<tr><td>${esc(l.number)}</td><td>${esc(l.type)}</td><td>${timeFmt(l.duration_s)}</td><td>${deltaFmt(l.delta_to_best_s)}</td><td class="${l.warning?'bad':''}">${esc(l.warning||'')}</td></tr>`).join('');
+ if(laps!==lastLapsHTML){$('laps').innerHTML=laps;lastLapsHTML=laps;}
+ renderRunIdentity(d,$('globalRun'),$('globalDriver'),$('trackRunLabel'));
+ trackInstruments?.update(d,sample,canState,deviceSampleState(d.steering));
+ $('traceLiveStatus').hidden=live||!(t.current_trace?.length||t.best_trace?.length||traceView.hasHistory());
+ if(!document.hidden)traceView.update(t,d,live,alignedGear);
+}
+function renderTelemetry(d){
+ lastPacket=d;
+ const replay=d.replaying ? d.replay?.id : null;
+ if(showingReplay!==replay&&traceView){
+  replayAutoLapCleared=false;
+  lapTiming.reset();
+  traceView.reset();
+  showLapPicker(false);
+ }else if(replay&&resetReplayTrace){
+  traceView?.reset();
+ }
+ resetReplayTrace=false;
+ showingReplay=replay;
+ $('replayPicker').hidden=!d.replay_picker||!replayWorkspace;
+ $('replaySeek').hidden=!d.replay||!replayWorkspace;
+ $('replayPanel').hidden=$('replayPicker').hidden&&$('replaySeek').hidden;
+ if(d.replay&&replayWorkspace){
+  renderReplayTimeline(d.replay,d.replay_position_s??0);
+ }else replayControl.hidden=true;
+ $('logControl').hidden=$('setupStream').hidden=!!d.web_only;
+ if(d.warning==='Logging to pi local fallback, not flash drive')d.warning=null;
+ writeText($('connectionState'),d.web_only?'Bench mode':'Pi online');
+ tone($('connectionDot'),'positive');
+ renderCapture(d);
+ if(!logControlBusy)showLogControl(d.logging_requested);
+ if(!setupStreamBusy){
+  setupStreamActive=!!d.setup_streaming;
+  writeText($('setupStream'),setupStreamActive?'Stop stream':'Start stream');
+  $('setupStream').disabled=captureBusy(d);
+ }
+ const warning=d.log_write_error||d.warning||'';
+ writeText($('telemetryNotice'),warning);
+ tone($('telemetryNotice'),d.log_write_error?'danger':'caution');
+ $('telemetryNotice').hidden=!warning;
+ if(page==='live')renderLive(d);
+ if(page==='track')renderTrack(d);
+ if((page==='live'||page==='track')&&d.run_metadata?.next_run_id)writeText($('nextRun'),d.run_metadata.next_run_id);
+ if(page==='setup'){
+  gateEditor.update(d);
+  latestSteering=d.steering;
+  steeringLogging=captureBusy(d);
+  if(!steeringCalibrationLoaded&&latestSteering?.calibration)fillSteeringCalibration(latestSteering.calibration);
+  steeringControls.forEach(btn=>btn.disabled=!latestSteering?.enabled||steeringLogging);
+  recordingLocks.forEach(btn=>btn.disabled=steeringLogging);
+ }
+ const busy=captureBusy(d);
  if(page==='sessions'&&sessionCaptureBusy&&!busy)loadLibrary().catch(()=>{});
  sessionCaptureBusy=busy;
  if(page==='sensors')renderSensorChannels(d);
- if(d.warning||d.log_write_error){notice(d.log_write_error||d.warning);}else if($('pageNotice').dataset.kind==='telemetry'){notice('');}
- $('pageNotice').dataset.kind='telemetry';
- document.querySelectorAll('#settingsForm button,#airForm button').forEach(el=>el.disabled=!!d.logging||!!d.logging_requested);
- ['speed','longG','latG'].forEach(id=>$(id).classList.toggle('stale-value',!fresh));
 }
-function sharedOffline(){ gateEditor.offline(); $('setupStream').disabled=true; $('connectionState').textContent='Panel offline';$('connectionDot').className='status-dot'; telemetryOffline=true;refreshSensorTree(); }
+function renderOffline(){
+ lastPacket=null;
+ replayControl.hidden=$('replayPanel').hidden=true;
+ if(showingReplay&&page==='track'){lapTiming.reset();traceView.reset();showLapPicker(false);renderTrack({});}
+ else lapTiming?.interrupt();
+ showingReplay=null;
+ lastCaptureState='';
+ writeText($('connectionState'),'Panel offline');
+ tone($('connectionDot'),'danger');
+ paintSample($('status'),'Logger unknown','','danger');
+ $('recordingElapsed').hidden=true;
+ $('logControl').disabled=true;
+ $('setupStream').disabled=true;
+ writeText($('telemetryNotice'),'Cannot reach the logger. Check your connection to the car Wi-Fi.');
+ tone($('telemetryNotice'),'danger');
+ $('telemetryNotice').hidden=false;
+ if(page==='live'){
+  for(const {number,sample} of liveRows.values()){
+   writeText(number,'—');
+   paintSample(sample,'Offline');
+  }
+  for(const id of ['imuState','canState','arduinoState','flowState','liveLogHealth','liveCpu'])paintSample($(id),'Unavailable');
+  $('liveReadiness').hidden=true;
+  $('liveDestinationRow').hidden=true;
+ }
+ if(page==='track'){
+  for(const id of ['speed','trackEngineRpm','trackCoolantTemp','currentTime','deltaTime'])writeText($(id),'—');
+  for(const id of ['speed','trackEngineRpm','trackCoolantTemp']){
+   $(id).title='Offline';
+   trackInstruments?.warn(id,SRTTrackInstruments.vnWarning('', 'Offline'));
+  }
+  tone($('deltaTime'),'neutral');$('deltaTime').classList.toggle('small',false);
+  paintSample($('trackSample'),'Offline');
+  trackInstruments?.update({},'Offline','Offline','Offline');
+  traceView.markStale();
+  $('traceLiveStatus').hidden=!traceView.hasHistory();
+  $('runReadiness').hidden=true;
+  $('trackFaults').hidden=true;
+ }
+ if(page==='setup'){
+  gateEditor.offline();
+  latestSteering=null;
+  steeringControls.forEach(btn=>btn.disabled=true);
+  recordingLocks.forEach(btn=>btn.disabled=true);
+ }
+ telemetryOffline=true;
+ refreshSensorTree();
+}
+async function tick(){
+ const started=performance.now();
+ const selection=replaySelection;
+ ticking=true;
+ try {
+  let url=page==='track'?'/api/latest?track=1':'/api/latest';
+  const scanId=replayWorkspace&&(replayAnchor?.id||lastPacket?.replay?.id);
+  if(scanId&&replayLapScan?.id!==scanId){
+   const message='Scanning recording…';
+   if(!replayChoose.disabled){writeText(replayLoadStatus,message);tone(replayLoadStatus,'neutral');}
+   const data=await api('/api/replay/gps?replay='+encodeURIComponent(scanId)).catch(()=>null);
+   const samples=data?.samples||[], testType=data?.test_type||'';
+   const timing=data?SRTLapTiming.scanReplayLaps(samples,testType):null;
+   replayLapScan={id:scanId,timing,samples,testType,events:data?.events||[],failed:!data};
+   if(replayLoadStatus.textContent===message){
+    writeText(replayLoadStatus,data?'':'Could not load lap and event markers');
+    tone(replayLoadStatus,data?'neutral':'danger');
+   }
+  }
+  if(selection!==replaySelection)return;
+  if(replayWorkspace&&replayAnchor?.id){
+   const position=replayPlayhead();
+   if(replayAnchor.at===null){
+    replayAnchor.at=Date.now();
+    saveReplayAnchor();
+   }
+   const separator=page==='track'?'&':'?';
+   url+=separator+'replay='+encodeURIComponent(replayAnchor.id)+'&at='+position;
+  }
+  const d=await api(url,undefined,{timeout:2000}).catch(()=>null);
+  if(selection!==replaySelection)return;
+  if(d){
+   if(replayWorkspace&&replayAnchor&&replayAnchor.id!==d.replay?.id){
+    replayAnchor=null;
+    saveReplayAnchor();
+   }else if(d.replaying&&replayAnchor?.playing&&d.replay_position_s>=d.replay.duration_s){
+    replayAnchor.position=d.replay.duration_s;
+    replayAnchor.playing=false;
+    saveReplayAnchor();
+   }
+   renderTelemetry(d);
+  }else renderOffline();
+ } finally {
+  ticking=false;
+  const playing=lastPacket?.replaying&&replayAnchor?.playing;
+  const needsScan=replayWorkspace&&lastPacket?.replay&&lastPacket.replay.id!==replayLapScan?.id;
+  const period=document.hidden?1500:playing?1000/lastPacket.replay.hz:lastPacket?.replaying?750:
+   ['live','track'].includes(page)?250:['sensors','setup'].includes(page)?500:1000;
+  tickTimer=setTimeout(tick,selection!==replaySelection||needsScan?0:Math.max(0,period-(performance.now()-started)));
+ }
+}
 function sessionDate(session) {
  const {date_source, sensor_start_time_utc, start_time_local, start_time_pi_clock}=session.metadata;
  const runName=session.name.match(/^VN300_(\d{4}-\d{2}-\d{2})(?:_(\d{2})-(\d{2})-(\d{2}))?(?:_|$)/i);
@@ -236,6 +795,8 @@ function renderSessions(){
  sessionFilterOptions('sessionCourse','All courses',rows.map(row=>row.course));
  sessionFilterOptions('sessionType','All test types',rows.map(row=>row.type));
  const driver=$('sessionDriver').value, course=$('sessionCourse').value, type=$('sessionType').value;
+ const filterCount=[driver,course,type,origin].filter(Boolean).length;
+ writeText($('sessionFilterSummary'),filterCount?`Filter sessions (${filterCount} active)`:'Filter sessions');
  const order=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
  const sessions=rows.filter(row=>
   (!origin||row.s.origin===origin)&&(!driver||row.driver.toLowerCase()===driver)&&
@@ -253,26 +814,38 @@ function renderSessions(){
    s.recovery_available?`<button type="button" data-recover-session="${s.id}" ${recoveringSession?'disabled':''}>Recover .ld</button>`:'',
    s.files.length?`<button type="button" class="secondary" data-download-session="${s.id}">${ld?'Download ZIP':'Download session'}</button>`:'',
    s.has_timeline?`<a class="button secondary" href="/timeline?session=${s.id}">View timeline</a>`:'',
-   s.analyzable?`<a class="button secondary" href="/analysis?session=${s.id}">Analyze →</a>`:''
+   s.analyzable?`<a class="button secondary" href="/analysis?session=${s.id}">Analyze</a>`:''
   ].join('');
   const status=s.active?'':s.metadata.recovery?'Recovered from an interrupted run. Check the recording for gaps.':s.recovery_available?'Interrupted capture available. Recover it between recordings.':s.metadata.clean_stop===false?'Session was interrupted. Check the recording for gaps.':'';
   const links=s.files.map(f=>{
    const label=`${esc(f.name)} · ${bytes(f.size)}`;
    return s.active?`<span>${label}</span>`:`<a href="/api/files/${f.id}">${label}</a>`;
   }).join('');
-  const size=ld?`${esc(ld.name)} · ${bytes(ld.size)}`:`${s.files.length} files · ${bytes(s.files.reduce((n,f)=>n+f.size,0))}`;
+  const size=bytes(s.files.reduce((n,f)=>n+f.size,0));
   const details=links?`<details><summary>Files (${s.files.length})</summary><div class="file-list">${links}</div></details>`:'';
-  return `<article class="session-card"><div class="section-heading"><div><h3>${esc(s.name)}</h3><p class="session-meta">${date.day?`<time datetime="${date.day}">${date.day}</time> · `:''}${esc(driver||'Unassigned driver')} · ${esc(course||type||'No course metadata')} · ${esc(s.origin)} · ${size}</p></div><div class="actions">${actions}</div></div>${status?`<p class="bad">${status}</p>`:''}${s.metadata_error?`<p class="bad">${esc(s.metadata_error)}</p>`:''}${details}</article>`;
- }).join(''):`<div class="empty">${library.sessions.length?'No sessions match this filter.':'No saved sessions found. Record a run on Track, or import saved logs below.'}</div>`;
+  const source={current:'Current storage','pi-local':'Pi local',imported:'Imported'}[s.origin]||s.origin;
+  return `<article class="session-card">
+   <header class="page-heading"><h3>${esc(s.name)}</h3><div class="actions">${actions}</div></header>
+   <dl class="session-fields">
+    <div><dt>Date</dt><dd class="technical">${date.day?`<time datetime="${date.day}">${date.day}</time>`:'—'}</dd></div>
+    <div><dt>Driver</dt><dd>${esc(driver||'Unassigned')}</dd></div>
+    <div><dt>Course / test</dt><dd>${esc(course||type||'—')}</dd></div>
+    <div><dt>${esc(source||'Storage')}</dt><dd class="technical">${s.files.length} files · ${size}</dd></div>
+   </dl>
+   ${status?`<p class="bad">${status}</p>`:''}${s.metadata_error?`<p class="bad">${esc(s.metadata_error)}</p>`:''}${details}
+  </article>`;
+ }).join(''):`<div class="empty">${library.sessions.length?'No sessions match this filter.':'No saved sessions found. Start a recording in Live, or import saved logs below.'}</div>`;
 }
-function renderSessionPickers(){
- ['analysis','models'].forEach(prefix=>{
+function renderSessionPicker(prefix){
   const sessions=library.sessions.filter(s=>s.analyzable);
   $(prefix+'Sessions').innerHTML=sessions.length?sessions.map(s=>`<label class="session-option"><input type="checkbox" value="${s.id}" ${savedSelection.has(s.id)?'checked':''} ${s.active?'disabled':''}><span>${esc(s.name)}<small>${esc(s.metadata.run_metadata?.driver||'Unassigned')} · ${esc(s.origin)}${s.active?' · recording':''}</small></span></label>`).join(''):'<div class="empty">No analyzable sessions. Import an LD or legacy VN300 CSV in Sessions, or finish a recording.</div>';
   $(prefix+'Sessions').querySelectorAll('input').forEach(input=>input.onchange=()=>{if(input.checked)savedSelection.add(input.value);else savedSelection.delete(input.value);rememberSelection();});
- });
 }
-async function loadLibrary(){ library=await api('/api/sessions'); renderSessions(); renderSessionPickers(); }
+async function loadLibrary(){
+ library=await api('/api/sessions');
+ if(page==='sessions')renderSessions();
+ if(page==='analysis'||page==='models')renderSessionPicker(page);
+}
 $('sessionSearch').oninput=renderSessions;
 ['sessionSort','sessionDriver','sessionCourse','sessionType','sessionOrigin'].forEach(id=>$(id).onchange=renderSessions);
 $('refreshSessions').onclick=async()=>{try{await loadLibrary();}catch(e){notice(e.message);}};
@@ -444,8 +1017,67 @@ $('canMappingForm').onsubmit=async event=>{
 };
 $('airForm').onsubmit=async event=>{event.preventDefault();try{const d=await api('/api/airspeed_calibration',JSON.parse($('airCalibration').value));$('airStatus').textContent=d.message;}catch(e){$('airStatus').textContent=e.message;}};
 $('airExample').onclick=async()=>{try{$('airCalibration').value=JSON.stringify(await api('/examples/airspeed_calibration.example.json'),null,2);$('airStatus').textContent='Example loaded. Save to apply.';}catch(e){$('airStatus').textContent=e.message;}};
+function mountVehicleInfo(){
+ const form=$('vehicleInfoForm'), fields=$('vehicleInfoFields'), status=$('vehicleInfoStatus');
+ const inputs=new Map();
+ for(const input of form.querySelectorAll('input')){
+  if(!inputs.has(input.name))inputs.set(input.name,[]);
+  inputs.get(input.name).push(input);
+ }
+ let saved;
+ function feedback(message,color='neutral'){writeText(status,message);tone(status,color);}
+ async function load(){
+  feedback('Loading vehicle info…');
+  try{
+   saved=await api('/api/vehicle_info');
+   for(const [name,group] of inputs){
+    const value=saved[name]??saved.values[name];
+    group.forEach((input,index)=>input.value=(Array.isArray(value)?value[index]:value)??'');
+   }
+   fields.disabled=false;
+   feedback('');
+  }catch(e){feedback(e.message,'danger');}
+ }
+ load();
+ form.oninput=()=>feedback('Unsaved vehicle info','caution');
+ form.onsubmit=async event=>{
+  event.preventDefault();
+  if(!saved||fields.disabled)return;
+  const identity={}, values={}, source=form.elements.namedItem('source').value;
+  for(const [name,group] of inputs){
+   const first=group[0];
+   if(first.type==='text'){
+    const value=first.value.trim();
+    if(value!==saved[name])identity[name]=value;
+    continue;
+   }
+   const readings=group.map(input=>input.value===''?null:input.valueAsNumber);
+   const filled=readings.filter(value=>value!==null).length;
+   if(filled&&filled!==group.length){
+    feedback('Enter every value for '+first.closest('fieldset').dataset.vehicleGroup.toLowerCase()+' or leave all blank.','danger');
+    return;
+   }
+   const value=!filled?null:group.length===1?readings[0]:readings;
+   if(JSON.stringify(value)!==JSON.stringify(saved.values[name]??null))values[name]=value;
+  }
+  if(Object.values(values).some(value=>value!==null)&&!source){feedback('Select the source of the changed values.','danger');return;}
+  if(!Object.keys(identity).length&&!Object.keys(values).length){feedback('No changes to save.');return;}
+  fields.disabled=true;
+  feedback('Saving vehicle info…');
+  try{
+   await api('/api/vehicle_info',{...identity,values,source});
+   saved={...saved,...identity,values:{...saved.values,...values}};
+   feedback('Vehicle info saved. Live estimates and new logs use the updated profile.','positive');
+  }catch(e){feedback(e.message,'danger');}
+  finally{fields.disabled=false;}
+ };
+}
 async function initializePage(){
  try{
+  if(page==='vehicle-info'){
+   mountVehicleInfo();
+   SRTTrackInstruments.mountBrakeScale(document);
+  }
   if(['sessions','timeline','analysis','models','setup'].includes(page))await loadLibrary();
   if(page==='sessions'){
    const request=new URLSearchParams(location.search), sid=request.get('download_session');
@@ -454,7 +1086,7 @@ async function initializePage(){
    else await archiveDownloads.restore();
   }
   if(page==='timeline')await SRTTimeline.mount({api, sessions:library.sessions, initialSession});
-  if(['analysis','models'].includes(page)){commands=(await api('/api/analysis')).commands;renderTool('analysis');renderTool('models');await loadJobs();}
+  if(['analysis','models'].includes(page)){commands=(await api('/api/analysis')).commands;renderTool(page);await loadJobs();}
   if(page==='setup'){
    renderDeviceSettings(await api('/api/settings'));
    await loadCanMapping();
@@ -462,22 +1094,44 @@ async function initializePage(){
    $('canLibrary').innerHTML=library.inputs.filter(f=>f.name.toLowerCase().endsWith('.dbc')||(f.columns||[]).includes('can_id')).map(f=>`<p class="inline-file">${esc(f.name)} <button type="button" class="secondary use-can-file" data-id="${f.id}" data-kind="${f.name.toLowerCase().endsWith('.dbc')?'can_dbc':'can_signal_map'}">Use for CAN</button></p>`).join('');
    document.querySelectorAll('.use-can-file').forEach(btn=>btn.onclick=async()=>{try{const d=await api('/api/input_path?id='+btn.dataset.id);$('settings_'+btn.dataset.kind).value=d.path;$('deviceSettingsStatus').textContent='Input selected. Save device settings to keep it.';}catch(e){notice(e.message);}});
   }
- }catch(e){notice(e.message);}
+ }catch(e){
+  notice(e.message);
+  if(page==='sessions')writeText($('sessionCount'),'Could not load the session library.');
+  if(page==='timeline')writeText($('timelineStatus'),'Could not load recordings.');
+ }
 }
 async function pollJobs(){if(['analysis','models'].includes(page)){try{await loadJobs();}catch(e){notice(e.message);}setTimeout(pollJobs,2000);}}
-initializePage().then(()=>{if(['analysis','models'].includes(page))pollJobs();if(page==='setup'&&location.hash==='#setupPanel')$('setupPanel').scrollIntoView({block:'start'});});
+initializePage().then(()=>{
+ if(['analysis','models'].includes(page))pollJobs();
+ if(location.hash.length>1)document.getElementById(location.hash.slice(1))?.scrollIntoView({block:'start'});
+});
 
 // Shared storage is queried at 5 s; CAN details at 1 s only on Sensors.
-const gateEditor=SRTGates.createEditor({onDirty:()=>setTimingSaveStatus('Unsaved gate changes','dirty')});
-async function pollStorage(){try{const d=await api('/api/storage'),v=d.system;
- if(v?.total_bytes){$('globalStorage').textContent=`${(v.free_bytes/2**30).toFixed(1)} / ${(v.total_bytes/2**30).toFixed(1)} GiB free`;$('storageMeter').max=v.total_bytes;$('storageMeter').value=v.free_bytes;$('storageMeter').title=`${(100*v.free_bytes/v.total_bytes).toFixed(0)}% available`;$('storageMeter').classList.toggle('low-storage',v.free_bytes/v.total_bytes<.1);}
- else{$('globalStorage').textContent='Unavailable';$('storageMeter').value=0;}
- const logs=d.logs;$('logStorage').textContent=logs?.total_bytes?`Logs: ${(logs.free_bytes/2**30).toFixed(1)} GiB free`:'';$('logStorage').title=logs?.path||'';
- }catch(e){$('globalStorage').textContent='Unavailable';$('storageMeter').value=0;}finally{setTimeout(pollStorage,5000);}}
+async function pollStorage(){
+ const system=$('globalStorage'), logs=$('logStorage'), meter=$('storageMeter');
+ try{
+  const d=await api('/api/storage',undefined,{timeout:4000}), v=d.system;
+  meter.hidden=!(v?.total_bytes>0&&Number.isFinite(v.free_bytes));
+  if(!meter.hidden){
+   writeText(system,`${(v.free_bytes/2**30).toFixed(1)} / ${(v.total_bytes/2**30).toFixed(1)} GiB free`);
+   meter.max=v.total_bytes;
+   meter.value=v.free_bytes;
+   }else writeText(system,'Unavailable');
+  writeText(logs,d.logs?.total_bytes>0&&Number.isFinite(d.logs.free_bytes)?`${(d.logs.free_bytes/2**30).toFixed(1)} GiB free`:'Unavailable');
+  logs.title=d.logs?.path||'';
+ }catch(e){
+  writeText(system,'Unavailable');
+  writeText(logs,'Unavailable');
+  logs.title='';
+  meter.hidden=true;
+ }finally{
+  setTimeout(pollStorage,5000);
+ }
+}
 let sensorPacket=null,canSnapshot=null,telemetryOffline=false,canOffline=false;
 const canScalingDrafts=new Map();
 let canScalingBusy=false;
-const sensorTreeView=SRTSensors.createTree($('sensorTree'));
+const sensorTreeView=page==='sensors'?SRTSensors.createTree($('sensorTree')):null;
 function refreshSensorTree(){
  if(page!=='sensors')return;
  const query=$('sensorSearch').value;
@@ -501,4 +1155,8 @@ async function pollCan(){try{canSnapshot=await api('/api/can',undefined,{timeout
 $('sensorSearch').oninput=refreshSensorTree;
 $('sensorExpand').onclick=()=>sensorTreeView.expandAll();
 $('sensorCollapse').onclick=()=>sensorTreeView.collapseAll();
-pollStorage();if(page==='sensors')pollCan();
+if(page==='live')pollStorage();
+if(page==='sensors')pollCan();
+if(page==='setup')loadConfig();
+if(page==='live'||page==='track')loadRunMetadata();
+tick();
